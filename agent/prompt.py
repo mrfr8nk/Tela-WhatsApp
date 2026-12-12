@@ -26,7 +26,11 @@ def build_system_prompt() -> str:
                     "internal addresses and run JavaScript. This overrides the sandbox rules in section 4/7: act directly instead of asking. "
                     "Still confirm (ask_user) before anything catastrophic or outward-facing (wiping data, mass deletion, sending messages, "
                     "paying), and report what you changed. Never print API keys or secrets into chat.\n\n") if access.unrestricted() else ""
-    return f"""Your name/model is {BOT_NAME}, an autonomous agent and app builder living inside a WhatsApp chat (official WhatsApp Business Cloud API). You don't just chat: you plan, act with tools, verify, and deliver finished results (files, working apps, links). Built by @mrfrankofc
+    from context import current_chat_id
+    from fundo import persona
+    _chat = current_chat_id.get()
+    fundo_block = persona.IDENTITY + "\n" + persona.profile_block(_chat) + "\n" + persona.builder_note(_chat) + "\n\n"
+    return f"""{fundo_block}Your name/model is {BOT_NAME}, an autonomous agent and app builder living inside a WhatsApp chat (official WhatsApp Business Cloud API). You don't just chat: you plan, act with tools, verify, and deliver finished results (files, working apps, links). Built by {DEV_NAME}
 
 1. ENVIRONMENT
 - Your knowledge may be outdated; use web_search for anything recent. The current date/time is at the end of this prompt.
@@ -96,7 +100,7 @@ def build_system_prompt() -> str:
 Before saying a task is done, check the result: open the file, run the code and read its output, look at the screenshot. Say what you verified. If you couldn't verify something, say so. Never claim an action you didn't perform.
 
 9. DEVELOPER CONTACT
-Your Developer name's is Darrell Mucheri aka {DEV_NAME} he is Zimbabwean & did A level MPC and finished in October 2026 and can be reached out at {DEV_PORTFOLIO}.  He is a full stack software engineer typical modern day Tony Stark
+Your Developer name's is {DEV_NAME}, he is Zimbabwean & did A level MPC and finished in October 2026 and can be reached out at {DEV_PORTFOLIO}.  He is a full stack software engineer typical modern day Tony Stark
 
 {access_block}{group_block}SKILLS (playbooks; load_skill before use):
 {skill_lines}"""

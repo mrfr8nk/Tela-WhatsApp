@@ -15,9 +15,16 @@ CUSTOM_TOOLS_DIR = DATA_DIR / "custom_tools"
 SKILLS_DIR = ROOT / "skills"
 AGENT_DB = DATA_DIR / "agent_memory.db"
 
-BOT_NAME = os.getenv("BOT_NAME", "Tela")
-DEV_NAME = os.getenv("DEV_NAME", "Mr Frank")
-DEV_PORTFOLIO = os.getenv("DEV_PORTFOLIO", "https://mrfrankofc.com/")
+BOT_NAME = os.getenv("BOT_NAME", "Fundo AI")
+DEV_NAME = os.getenv("DEV_NAME", "Darrell Mucheri")
+DEV_PORTFOLIO = os.getenv("DEV_PORTFOLIO", "https://darrellmucheri.com/")
+# Fundo: lowest plan that may use the agent's heavy tools (shell, projects, previews, browser). FREE/STARTER/BASIC/PRO/PREMIUM
+AGENT_BUILDER_MIN_PLAN = os.getenv("AGENT_BUILDER_MIN_PLAN", "PRO").upper()
+# Fundo: Paynow (EcoCash). Leave empty to disable online payments (use gift codes / /grant instead).
+PAYNOW_ID = os.getenv("PAYNOW_ID", "")
+PAYNOW_KEY = os.getenv("PAYNOW_KEY", "")
+PAYNOW_AUTH_EMAIL = os.getenv("PAYNOW_AUTH_EMAIL", "")
+BOT_PHONE = os.getenv("BOT_PHONE", "")          # the bot's WhatsApp number (digits), used for invite links
 TIMEZONE = os.getenv("TIMEZONE", "Africa/Harare")
 
 def env_list(*names: str) -> list[str]:

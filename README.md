@@ -1,20 +1,44 @@
-# Tela for WhatsApp (v3.1)
+# Fundo AI for WhatsApp
 
-Tela's agent (app builder, shell, browser, memory, skills, scheduler, Gemini vision) running on the **official WhatsApp Business Cloud API**.
-Only the Telegram layer was replaced; the agent itself is unchanged. 125 tests pass without any API keys or Meta account.
+One bot that combines **Fundo AI** (the Zimbabwean student assistant: plans, credits, ZIMSEC project PDFs, mock exams, library, EcoCash payments)
+with the **Tela agent** (tools, app builder, shell, browser, memory, scheduler, Gemini vision) on the **official WhatsApp Business Cloud API**.
+Python, one process, SQLite (no MongoDB). 151 automated tests pass without any API keys or Meta account.
 
-## Telegram feature -> WhatsApp version
-| Telegram | WhatsApp |
+## What students get
+| Feature | How |
 |---|---|
-| Chat with the agent, tools, builder, memory, skills | Same |
-| Photos, documents, PDFs, voice notes, video in | Same (voice notes are transcribed, images analysed by Gemini). Replying to an earlier photo/file brings that file back in |
-| Files and images out (`send_media`) | Same; JPEG/PNG up to 5 MB as image, MP4 up to 16 MB, audio up to 16 MB, anything else or bigger (up to 100 MB) as a document |
-| Slash commands + Telegram command menu | `/help /stop /plan /projects /ps /tasks /notes /mode /id /reset /tools /skills /agent /gemini` still work. Send **menu** for a tap-able list; `stop` and `help` work without the slash |
-| `ask_user` inline buttons | Reply buttons (up to 3 options) or a pick-list (4-6); typing the option or its number also works |
-| Live status message that edits itself | WhatsApp cannot edit messages, so: typing indicator, then a few sparse progress messages only on long tasks (first after 15 s, max 6) |
-| Reminders / scheduled tasks | Same, but see the 24-hour rule below |
-| Groups, forum topics | Not supported (the Cloud API is 1-to-1 here); group settings were removed |
-| Telegram id as owner | Your WhatsApp number (digits only, with country code) in `OWNER_IDS`; send `/id` to see yours |
+| Chat with Fundo AI on any subject, Shona/Ndebele/English | just type; fast path for simple questions, full agent for hard ones |
+| Photos, PDFs, voice notes, video understood | automatic (Gemini) |
+| Full ZIMSEC school-based project PDF (preamble + 6 stages, 50 marks, level rules for Grade 1-4 / 5-7 / Form 1-2 / 3-4 / 5-6, poster on the cover) | Menu > Project PDF |
+| AI Notebook (revision notes PDF) | Menu > AI Notebook |
+| AI mock exam + marking scheme from 100+ ZIMSEC/Cambridge subject paper structures | Menu > Mock exam |
+| Flash quiz with tap-to-answer and scoring | Menu > Flash quiz |
+| Image generation, voice replies (text to speech) | Menu > Generate image / Voice reply |
+| Library: past papers, syllabuses, marking schemes, textbooks, notes (search, upload, owner approval, rewards) | Menu > Library |
+| Welcome + terms, onboarding (name, level, grade, school search over 5,023 schools), profile | automatic on first message |
+| Plans FREE / STARTER $1 / BASIC $3 / PRO $10 / PREMIUM $20, credits, daily + 30-day limits, bonus balances | send `plans`, `usage`, `upgrade` |
+| Referrals (+5 chats, +2 images, +1 PDF for the referrer), gift codes, support | `invite`, `redeem CODE`, `support text` |
+| **Build apps / websites, run code, browse** (the Tela agent) | PRO and PREMIUM (change with `AGENT_BUILDER_MIN_PLAN`) |
+
+Owners (numbers in `OWNER_IDS`) are never limited and get: `/stats /users /broadcast <text> /grant <number> <PLAN> [days] /gift <PLAN> [uses] /block /unblock /unlimited on|off /pending /approve <id> /reject <id>`, plus all Tela commands (`/mode`, `/id`, ...).
+
+## Credits and limits (ported from the original bot)
+- FREE: 25 chats, 3 images, 1 PDF, 3 mock exams, 10 voice replies per **day** (resets at midnight Harare time); library 5 downloads a day.
+- Paid plans: monthly counters on a rolling 30-day cycle from activation; a plan lasts 30 days then drops to FREE. Activating adds credits (200 / 1,000 / 5,000 / 20,000).
+- Bonus balances (referrals, upload rewards: every 3 approved uploads = +1 PDF, +10 chats, +2 images) are used when the plan allowance is spent.
+- A failed generation is not counted.
+
+## Secrets to set
+Required: `WA_ACCESS_TOKEN`, `WA_PHONE_NUMBER_ID`, `WA_VERIFY_TOKEN`, `WA_APP_SECRET`. Needed for the AI: `AGNES_API_KEYS` (chat, agent) and `GEMINI_API_KEYS` (vision, voice notes, image generation, text to speech).
+Recommended: `OWNER_IDS` (your number), `BOT_PHONE` (invite links). Optional: `PAYNOW_ID`, `PAYNOW_KEY` (EcoCash), `ALLOWED_NUMBERS`, `WA_REMINDER_TEMPLATE`. See `.env.example`.
+
+## What changed from the old Fundo bot, and what is NOT verified
+- **Dead third-party APIs removed** (bk9, omegatech, pollinations, stacktoy workers, duckai, tmpfiles, nvidia, etc.). Text now uses Agnes, everything multimodal uses Gemini.
+- **AI song generator dropped**: it only worked through a dead API and there is no live replacement.
+- **Library starts empty.** The old file links were on dead hosts, so nothing could be carried over; upload files as the owner (they are approved at once) or let students upload.
+- **Not tested against live services** (no keys or network were available while building): Gemini image generation and text to speech, and **Paynow EcoCash**. The Paynow call follows their documented remote-transaction API, but run a test payment in Paynow test mode before charging real money. Until `PAYNOW_ID`/`PAYNOW_KEY` are set, use gift codes and `/grant`.
+- Proactive messages (broadcasts, reminders, approvals) only reach people inside WhatsApp's 24 h window; others get them when they next write (or via `WA_REMINDER_TEMPLATE`). Automatic re-engagement nudges from the old bot were not ported for that reason.
+- **Security: the old Fundo zip contained a hard-coded MongoDB password and an admin username/password. None of it was copied here. Rotate the MongoDB password and the admin password now and remove them from that repo.**
 
 ## WhatsApp setup (one time, about 15 minutes)
 1. Go to **developers.facebook.com > My Apps > Create App**, type *Business*. Add the **WhatsApp** product. Meta gives you a free test number and lets you add up to 5 recipient numbers; for real users add your own number and finish business verification.

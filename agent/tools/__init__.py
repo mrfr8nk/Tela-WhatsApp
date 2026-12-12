@@ -7,6 +7,10 @@ for _m in (plan_tool, ask_tool, delegate, shell, files, search, process_tool, pr
            analyze_file, skills_tool, tool_builder, meowdl):
     BUILTIN.update(_m.TOOLS)
 
+# Fundo study tools (plan-aware) and the builder gate
+from fundo import plans as _plans, tools as _fundo_tools
+BUILTIN.update(_fundo_tools.TOOLS)
+
 # Read-only tools with no ordering dependency: when the model asks for several in one step they run concurrently.
 PARALLEL_SAFE = {"read_file", "list_files", "grep", "glob", "web_search", "web_fetch", "analyze_file", "download_file"}
 
@@ -14,7 +18,7 @@ PARALLEL_SAFE = {"read_file", "list_files", "grep", "glob", "web_search", "web_f
 # ---- per-request tool selection: fewer schema tokens per model call = faster, cheaper steps -------------------------------
 import re as _re
 
-CORE = {"update_plan", "ask_user", "delegate", "shell", "read_file", "write_file", "edit_file", "list_files", "grep", "glob",
+CORE = {"my_account", "update_plan", "ask_user", "delegate", "shell", "read_file", "write_file", "edit_file", "list_files", "grep", "glob",
         "web_search", "web_fetch", "send_media", "analyze_file", "notes", "load_skill"}
 GROUPS = [
     ({"project", "process", "preview"}, _re.compile(r"build|app\b|apps\b|site|page|server|flask|fastapi|express|node|api\b|project|deploy|preview|"
@@ -27,12 +31,22 @@ GROUPS = [
 ]
 
 
+def _locked() -> bool:
+    from context import current_chat_id
+    c = current_chat_id.get()
+    return c is not None and not _plans.builder_allowed(str(c))
+
+
 def select(text: str, recent_tools=()) -> set[str]:
     """Names of the built-in tools to offer for this request (everything is still executable if the model asks for it)."""
     names = set(CORE) | set(recent_tools)
     for group, rx in GROUPS:
         if rx.search(text or ""):
             names |= group
+    if _re.search(_fundo_tools.KEYWORDS, text or "", _re.I):
+        names |= set(_fundo_tools.TOOLS)
+    if _locked():
+        names -= _fundo_tools.HEAVY
     return names
 
 
@@ -52,6 +66,8 @@ def names() -> dict:
 
 
 def execute(name: str, args: dict):
+    if name in _fundo_tools.HEAVY and _locked():
+        return {"error": "LOCKED: building apps, running code and browsing are part of the PRO plan. Tell the student kindly and suggest sending *plans*."}
     if name in BUILTIN:
         return BUILTIN[name][1](args)
     if name in tool_builder.custom_schemas():

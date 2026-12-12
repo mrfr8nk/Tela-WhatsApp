@@ -453,7 +453,7 @@ def test_menu_start_and_list_reply_commands(monkeypatch, env):
     calls = fake_agent(monkeypatch)
     bot.on_message(inbound(chat, "menu"))
     kind, _, body, rows = wait_for(lambda: next((i for i in fake.log if i[0] == "list"), None))
-    assert len(rows) == 10 and all(r[0].startswith("cmd:") for r in rows) and {"cmd:help", "cmd:stop", "cmd:reset"} <= {r[0] for r in rows}
+    assert len(rows) == 10 and all(r[0].startswith("fd:") for r in rows) and {"fd:chat", "fd:project", "fd:account"} <= {r[0] for r in rows}
     bot.on_message(inbound(chat, "/start"))
     kind, _, body, buttons = wait_for(lambda: next((i for i in fake.log if i[0] == "buttons"), None))
     assert "Ann" in body and [b[0] for b in buttons] == ["cmd:menu", "cmd:help"]

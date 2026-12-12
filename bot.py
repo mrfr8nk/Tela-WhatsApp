@@ -1,4 +1,4 @@
-"""Tela on WhatsApp (official Cloud API): Meta webhook -> ordered per-chat handling -> agent -> WhatsApp messages.
+"""Fundo AI on WhatsApp (built on the Tela agent) (official Cloud API): Meta webhook -> ordered per-chat handling -> agent -> WhatsApp messages.
 
 Run:  python bot.py                                   (dev server)
       gunicorn -w 1 --threads 32 -b 0.0.0.0:$PORT "bot:create_app()"   (production: ONE worker, state lives in this process)
@@ -20,6 +20,7 @@ import wa_state
 from agent import access, ask, browser, clitools, scheduler, shellsession, uploads
 from agent.core import agent as run_agent
 from commands import basic
+from fundo import flows, plans
 from commands.gemini import gemini
 from context import current_chat_id
 from settings import (ALLOWED_NUMBERS, PORT, ROOT, WA_ACCESS_TOKEN, WA_ALLOW_UNSIGNED, WA_APP_SECRET, WA_PHONE_NUMBER_ID, WA_REMINDER_LANG,
@@ -229,7 +230,7 @@ class WhatsAppBot:
             self.hold(chat_id, text)
 
     def send_menu(self, chat_id) -> None:
-        self.wa.send_list(chat_id, "What would you like to do? Or just type your request.", "Open menu", MENU_ROWS, title="Commands")
+        flows.send_menu(self, chat_id)
 
     def send_start(self, m: Inbound) -> None:
         self.wa.send_buttons(m.chat_id, basic.start(m), [("cmd:menu", "Menu"), ("cmd:help", "Help")])
@@ -263,7 +264,7 @@ class WhatsAppBot:
             if bid.startswith("ask:"):
                 self.lanes.now(lambda: self.on_ask_tap(m, bid))
                 return
-            m.type, m.text = "text", ("/" + bid[4:] if bid.startswith("cmd:") else m.text)
+            m.type, m.text = "text", ("/" + bid[4:] if bid.startswith("cmd:") else "/fd " + bid[3:] if bid.startswith("fd:") else m.text)
         text = (m.text or "").strip()
         if m.type == "text":
             if ask.answer_text(chat, text):                                    # typed answer to a pending ask_user question
@@ -289,6 +290,8 @@ class WhatsAppBot:
         if m.media:
             return self.on_media(m)
         text = (m.text or "").strip()
+        if flows.handle(self, m, text):                   # Fundo: onboarding, menu, study tools, plans, admin
+            return
         if text.lower() in ("menu", "help"):
             text = "/" + text.lower()
         if text.startswith("/"):
@@ -327,6 +330,10 @@ class WhatsAppBot:
             current_chat_id.reset(tok)
 
     def on_media(self, m: Inbound) -> None:
+        if flows.needs_welcome(m.chat_id):
+            return flows.welcome(self, m, "")
+        if flows.handle_media(self, m):
+            return
         block = self.ingest(m, m.media)
         if block:
             self.run_agent_turn(m, block)
@@ -348,12 +355,16 @@ class WhatsAppBot:
             except Exception as e:
                 print(f"[status] {e!r}")
 
+        ok, limit_msg = plans.check(chat, "chat")
+        if not ok:
+            return self.reply(chat, limit_msg)
         status = Status(say)
         tok = current_chat_id.set(chat)
         try:
             with typing(self.wa, m.id):
                 answer = run_agent(text, chat, m.name, on_event=status, route=route, user_id=m.user_id)
             status.clear()
+            plans.consume(chat, "chat")
             self.reply(chat, answer, quote=m.id if time.monotonic() - t0 > QUOTE_AFTER else None)
         except Exception as e:
             print(f"AGENT TURN ERROR: {e!r}")

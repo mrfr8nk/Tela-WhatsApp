@@ -9,6 +9,8 @@ sys.path.insert(0, str(ROOT))
 os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="sagentic_test_")
 os.environ.setdefault("AGNES_API_KEYS", "test-key")
 os.environ["WA_MIN_GAP"] = "0"   # no pacing delays in tests
+os.environ["FUNDO_ONBOARDING"] = "0"
+os.environ["AGENT_BUILDER_MIN_PLAN"] = "FREE"   # legacy agent tests run the shell as a plain student; Fundo tests set the real default
 
 # Optional third-party packages that tests never really use
 for name in ("openai",):

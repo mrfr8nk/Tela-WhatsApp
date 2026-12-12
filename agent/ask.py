@@ -13,7 +13,7 @@ from context import current_user_id
 _pending: dict[str, dict] = {}
 
 
-def ask(chat_id, question: str, options: list[str], timeout: int = 120) -> dict:
+def ask(chat_id, question: str, options: list[str], timeout: int = 120, details: list[str] | None = None) -> dict:
     from wa import get_client
 
     options = [str(o)[:40] for o in options][:6]
@@ -27,7 +27,7 @@ def ask(chat_id, question: str, options: list[str], timeout: int = 120) -> dict:
         if len(options) <= 3:
             wa.send_buttons(chat_id, q, [(f"ask:{token}:{i}", o) for i, o in enumerate(options)])
         else:
-            wa.send_list(chat_id, q, "Choose", [(f"ask:{token}:{i}", o) for i, o in enumerate(options)])
+            wa.send_list(chat_id, q, "Choose", [(f"ask:{token}:{i}", o, (details[i] if details and i < len(details) else "")) for i, o in enumerate(options)])
     except Exception as e:
         print(f"[ask] interactive message failed ({e!r}); falling back to text")
         wa.send_text(chat_id, q + "\n" + "\n".join(f"{i + 1}. {o}" for i, o in enumerate(options)) + "\n(reply with the option or its number)")

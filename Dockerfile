@@ -4,7 +4,7 @@ ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 DEBIAN_FRONTEND=noninteractive
 
 # CLI tools the agent (and the pdf skill) use. Render's native Python runtime can't apt-get these.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ffmpeg git curl ca-certificates poppler-utils qpdf tesseract-ocr imagemagick jq zip unzip nodejs npm ripgrep \
+        ffmpeg git curl ca-certificates poppler-utils qpdf tesseract-ocr imagemagick jq zip unzip nodejs npm ripgrep fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
 
 RUN curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg \

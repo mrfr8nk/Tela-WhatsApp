@@ -2,7 +2,7 @@
 # After deploy your webhook URL is  https://<service>.onrender.com/webhook
 services:
   - type: web
-    name: whatsapp-agent
+    name: fundo-ai
     runtime: docker
     dockerfilePath: ./Dockerfile
     plan: starter
@@ -25,6 +25,12 @@ services:
       - key: AGNES_API_KEYS        # comma separated: key1,key2,key3
         sync: false
       - key: GEMINI_API_KEYS       # comma separated; only helps if keys are from different Google projects
+        sync: false
+      - key: BOT_PHONE             # the bot's WhatsApp number, digits only (for invite links)
+        sync: false
+      - key: PAYNOW_ID             # optional: EcoCash payments
+        sync: false
+      - key: PAYNOW_KEY
         sync: false
       - key: DATA_DIR
         value: /data
