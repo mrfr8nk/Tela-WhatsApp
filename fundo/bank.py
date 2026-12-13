@@ -149,7 +149,7 @@ def compose(spec: dict) -> dict:
 
 
 def _generate(spec, paper, marks: int, topics) -> list[dict]:
-    sys = ("You are a senior ZIMSEC/Cambridge examiner. Write ORIGINAL exam questions in the style of real papers, with correct answers. Zimbabwe uses Forms 1-6. "
+    sys = ("You are a senior ZIMSEC/Cambridge examiner. Write ORIGINAL exam questions in the style of real papers, with correct answers. Zimbabwe uses Forms 1-6. " + study.MATH + " "
            'Return a JSON array of {"text": str (with sub-parts (a)(b) when suitable), "marks": int, "qtype": "mcq|structured|essay|calculation", '
            '"options": [4 strings, only for mcq], "answer": "model answer / marking points with mark allocation"}.')
     data = llm.complete_json(sys, f"{spec['board']} {spec['level']} {spec['subject']} {paper.get('name', '')} ({paper.get('type', '')}). "

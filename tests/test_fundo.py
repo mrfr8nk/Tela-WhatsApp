@@ -471,6 +471,7 @@ def test_cdn_material_downloads_on_first_use(monkeypatch, tmp_path):
     import requests
 
     class R:
+        headers = {"Content-Type": "application/pdf"}
         def raise_for_status(self): pass
         def iter_content(self, n): yield b"%PDF-1.4 fake"
         def __enter__(self): return self
@@ -634,11 +635,15 @@ def test_library_browser_walks_level_grade_subject_to_files(monkeypatch):
     assert [g[1] for g in grades][:4] == ["Form 1", "Form 2", "Form 3", "Form 4"]
     flows.handle(bot, msg(chat, "/fd lg:1"), "/fd lg:1")                                              # Form 2
     subjects = bot.wa.log[-1][1][3]
-    assert any(subj in r[1] for r in subjects)
+    assert any(subj in r[1] for r in subjects) and any("Mathematics" in r[1] for r in subjects)     # DB subjects first, then Fundo's full list
     idx = next(i for i, r in enumerate(subjects) if subj in r[1])
     flows.handle(bot, msg(chat, f"/fd lsub:{idx}"), f"/fd lsub:{idx}")
-    files = bot.wa.log[-1][1][3]
-    assert [r[0] for r in files] == [f"fd:mat:{mid}"]                                                 # only the Form 2 book, not Form 4
+    listing = " ".join(t for _, t in bot.said)
+    assert "*1.*" in listing and "Form 2 Book" in listing and "Form 4 Book" not in listing           # numbered list, only the Form 2 book
+    assert flows._state(chat)["step"] == "libpick" and flows._state(chat)["ids"] == [mid]
+    n0 = len(sent)
+    flows.handle(bot, msg(chat, "1"), "1")                                                          # reply with the number to get it
+    assert sent[n0:] == [mid]
     # A Level skips the grade step, and an empty subject becomes a request instead of a dead end
     flows.handle(bot, msg(chat, "/fd ll:paper:alevel"), "/fd ll:paper:alevel")
     assert "Nothing uploaded" in bot.wa.log[-1][1][1]
@@ -668,3 +673,99 @@ def test_mongo_refresh_picks_up_new_library_files_on_a_running_server(fake_mongo
     store.user(phone())                                                                                 # server already has data
     mongo.restore_if_empty()
     assert any(m["ref"] == "n1" and m["level"] == "alevel" for m in store.materials("approved", subject="Chemistry"))
+
+
+# ---------------------------------------------------------------------------------------------- dead CDN domain, LaTeX, numbered resources
+def test_old_gleeze_links_are_rewritten_everywhere(monkeypatch, tmp_path):
+    old = "https://media.mrfrankofc.gleeze.com/fundo/materials/Maths_P1.pdf"
+    new = "https://mrfranko-cdn.hf.space/fundo/materials/Maths_P1.pdf"
+    assert store.fix_url(old) == new and store.fix_url("https://x.gleeze.com/a.pdf") == "https://mrfranko-cdn.hf.space/a.pdf" and store.fix_url("https://ok.com/a.pdf") == "https://ok.com/a.pdf"
+    mid = store.add_material(category="paper", subject="Maths", title=f"Maths {uuid.uuid4().hex[:5]}", url=old, status="approved")
+    assert store.material(mid)["url"] == new                                                           # fixed on the way in
+    with store._db() as db:                                                                            # and rows already stored with the old link
+        db.execute("UPDATE materials SET url=? WHERE id=?", (old, mid))
+    assert store.migrate_urls() >= 1 and store.material(mid)["url"] == new
+    monkeypatch.setattr(library, "DIR", tmp_path)
+    import requests
+    tried = []
+
+    class R:
+        headers = {"Content-Type": "application/pdf"}
+        def raise_for_status(self): pass
+        def iter_content(self, n): yield b"%PDF-1.4 ok"
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+    monkeypatch.setattr(requests, "get", lambda url, **k: tried.append(url) or R())
+    assert library.path_of(store.material(mid)).read_bytes().startswith(b"%PDF") and tried == [new]
+
+
+def test_cdn_cold_start_html_page_is_retried_then_fails_cleanly(monkeypatch, tmp_path):
+    monkeypatch.setattr(library, "DIR", tmp_path)
+    monkeypatch.setattr(library.time, "sleep", lambda s: None)
+    mid = store.add_material(category="paper", subject="Maths", title=f"Maths {uuid.uuid4().hex[:5]}", url="https://mrfranko-cdn.hf.space/a.pdf", status="approved")
+    import requests
+    n = {"i": 0}
+
+    class R:
+        def __init__(self, ct): self.headers = {"Content-Type": ct}
+        def raise_for_status(self): pass
+        def iter_content(self, k): yield b"%PDF-1.4 real"
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+
+    def fake(url, **k):
+        n["i"] += 1
+        return R("text/html" if n["i"] < 3 else "application/pdf")                                      # Space still booting twice, then up
+    monkeypatch.setattr(requests, "get", fake)
+    assert library.path_of(store.material(mid)).read_bytes().startswith(b"%PDF") and n["i"] == 3
+    monkeypatch.setattr(requests, "get", lambda url, **k: R("text/html"))
+    mid2 = store.add_material(category="paper", subject="Maths", title=f"Maths {uuid.uuid4().hex[:5]}", url="https://mrfranko-cdn.hf.space/b.pdf", status="approved")
+    with pytest.raises(RuntimeError, match="CDN download failed"):
+        library.path_of(store.material(mid2))
+
+
+def test_latex_is_typeset_into_pdfs_and_money_is_left_alone(tmp_path):
+    from fundo import mathimg
+    md = (r"Roots: $x = \frac{-b \pm \sqrt{b^2-4ac}}{2a}$ and a pen costs $5 and a book $20." + "\n\n" + r"$$\int_0^1 x^2\,dx = \frac13$$" + "\n\n"
+          + r"\[ \begin{aligned} 2x+y &= 7 \\ x-y &= 2 \end{aligned} \]" + "\n\n" + r"Water $\ce{H2O}$, bad $\begin{cases}x\end{cases}$ falls back.")
+    out = pdf.build(tmp_path / "m.pdf", "Maths", "Notes", [], [("Algebra", md)])
+    assert out.read_bytes().startswith(b"%PDF")
+    assert len(list(mathimg.CACHE.glob("*.png"))) >= 4                                                  # formulas became images
+    inline = pdf._inline(r"cost $5 and $20, area $\pi r^2$")
+    assert "$5 and $20" in inline and inline.count("<img") == 1
+    assert mathimg.display_imgs(r"\begin{aligned}a&=1\\b&=2\end{aligned}") and len(mathimg.display_imgs(r"a=1 \\ b=2")) == 2
+    from fundo.textclean import latex_to_unicode
+    assert latex_to_unicode("pays $5 and $20") == "pays $5 and $20" and "×" in latex_to_unicode(r"$3 \times 4$")
+
+
+def test_quiz_text_for_whatsapp_has_no_latex(monkeypatch):
+    chat, bot = phone(), FakeBot()
+    q = {"question": r"Solve $x^2 = 9$", "options": [r"$x=3$", "x=4", "x=5", "x=6"], "answer": 0, "explanation": r"Since $\sqrt{9}=3$."}
+    monkeypatch.setattr(study, "quiz_questions", lambda *a, **k: [q])
+    seen = []
+    monkeypatch.setattr(flows.ask, "ask", lambda c, text, opts, timeout=0, details=None: seen.append((text, details)) or {"answer": "A"})
+    flows._run_quiz(bot, chat, "Maths - Algebra")
+    assert "$" not in seen[0][0] and "x²" in seen[0][0] and "$" not in seen[0][1][0]
+
+
+def test_numbered_resource_list_shows_everything_and_multi_pick(monkeypatch):
+    tag = uuid.uuid4().hex[:5]
+    ids = [store.add_material(category="paper", board="ZIMSEC", level="olevel", subject=f"Maths{tag}", year=str(2010 + i), paper="P1", title=f"{['June', 'November'][i % 2]} {2010 + i} P1 {tag}", url=f"https://x/{tag}{i}.pdf", status="approved") for i in range(14)]
+    chat, bot = phone(), FakeBot()
+    sent = []
+    monkeypatch.setattr(flows, "_send_material", lambda b, c, i: sent.append(i))
+    flows.handle(bot, msg(chat, f"/fd lib:paper"), "/fd lib:paper")
+    flows.handle(bot, msg(chat, "/fd ll:paper:olevel"), "/fd ll:paper:olevel")
+    flows.handle(bot, msg(chat, "/fd lg:all"), "/fd lg:all")
+    subs = bot.wa.log[-1][1][3]
+    idx = next(i for i, r in enumerate(subs) if f"Maths{tag}"[:21] in r[1])
+    flows.handle(bot, msg(chat, f"/fd lsub:{idx}"), f"/fd lsub:{idx}")
+    text = "\n".join(t for _, t in bot.said)
+    assert "(14 files)" in text and "*14.*" in text and text.index("2023") < text.index("2010")           # all of them, newest first
+    order = flows._state(chat)["ids"]
+    flows.handle(bot, msg(chat, "1 3, 5"), "1 3, 5")
+    assert sent == [order[0], order[2], order[4]]
+    flows.handle(bot, msg(chat, "99"), "99")
+    assert "from 1 to 14" in bot.said[-1][1]
+    flows.handle(bot, msg(chat, "2"), "2")                                                              # still in the list: pick another
+    assert sent[-1] == order[1]

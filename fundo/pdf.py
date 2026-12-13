@@ -13,7 +13,7 @@ from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas as _canvas
 from reportlab.platypus import BaseDocTemplate, Frame, Image, KeepTogether, PageBreak, PageTemplate, Paragraph, Spacer, Table, TableStyle
 
-from . import theme
+from . import mathimg, theme
 from .textclean import latex_to_unicode
 
 ASSETS = Path(__file__).parent / "assets"
@@ -46,12 +46,31 @@ def _safe(t: str) -> str:
     return t
 
 
-def _inline(t: str) -> str:
+def _inline(t: str, size: float = 11) -> str:
+    """Markdown-ish text -> ReportLab markup. Maths between $...$ becomes typeset images; stray LaTeX falls back to Unicode."""
+    spans: list[str] = []
+
+    def stash(m):
+        expr = m.group(1) if m.group(1) is not None else m.group(2)
+        if expr is None or mathimg._is_money(expr):
+            return m.group(0)
+        img = mathimg.inline_img(expr, size)
+        spans.append(img if img else "<i>" + escape(_safe(expr)) + "</i>")
+        return f"\x00{len(spans) - 1}\x00"
+    t = mathimg.DISPLAY.sub(lambda m: _disp_inline(m, spans, size), t)
+    t = mathimg.INLINE.sub(stash, t)
     t = escape(_safe(t))
     t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t)
     t = re.sub(r"(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])", r"<i>\1</i>", t)
     t = re.sub(r"`([^`]+)`", r"<font face='Courier'>\1</font>", t)
-    return t
+    return re.sub(r"\x00(\d+)\x00", lambda m: spans[int(m.group(1))], t)
+
+
+def _disp_inline(m, spans, size):
+    expr = m.group(1) or m.group(2)
+    img = mathimg.inline_img(expr, size)
+    spans.append(img if img else "<i>" + escape(_safe(expr)) + "</i>")
+    return f"\x00{len(spans) - 1}\x00"
 
 
 def styles() -> dict:
@@ -118,7 +137,15 @@ class NumberedCanvas(_canvas.Canvas):
 def markdown_flow(text: str, st: dict | None = None) -> list:
     """Light markdown -> flowables: # headings, - bullets, 1. lists, | tables |, **bold**, blank-line paragraphs."""
     st = st or styles()
-    out, para, lines = [], [], text.replace("\r", "").split("\n")
+    out, para = [], []
+    text = text.replace("\r", "")
+    blocks: list[str] = []
+
+    def hold(m):                                    # display equations on their own: centred images, never inside a paragraph
+        blocks.append(m.group(1) or m.group(2))
+        return f"\n@@MATH{len(blocks) - 1}@@\n"
+    text = re.sub(r"(?:^|\n)[ \t]*(?:\$\$(.+?)\$\$|\\\[(.+?)\\\])[ \t]*(?=\n|$)", hold, text, flags=re.S)
+    lines = text.split("\n")
 
     def flush():
         if para:
@@ -153,6 +180,17 @@ def markdown_flow(text: str, st: dict | None = None) -> list:
                                        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f8fafc")]), ("VALIGN", (0, 0), (-1, -1), "TOP"),
                                        ("TOPPADDING", (0, 0), (-1, -1), 3), ("BOTTOMPADDING", (0, 0), (-1, -1), 3)]))
                 out += [t, Spacer(1, 6)]
+        elif re.fullmatch(r"@@MATH\d+@@", s):
+            flush()
+            expr = blocks[int(s[6:-2])]
+            imgs = mathimg.display_imgs(expr)
+            if imgs:
+                for p_ in imgs:
+                    w, h = mathimg.size_pt(p_)
+                    out.append(Image(str(p_), width=w, height=h, hAlign="CENTER"))
+                out.append(Spacer(1, 4))
+            else:
+                out.append(Paragraph("<i>" + escape(_safe(expr)) + "</i>", st["body"]))
         elif _CALLOUT.match(s):
             flush()
             out.append(callout(s, st))

@@ -10,7 +10,7 @@ _SUB = str.maketrans("0123456789+-", "₀₁₂₃₄₅₆₇₈₉₊₋")
 
 
 def latex_to_unicode(t: str) -> str:
-    t = re.sub(r"\$\$?(.+?)\$\$?", r"\1", t, flags=re.S)
+    t = re.sub(r"\$\$?(.+?)\$\$?", lambda m: m.group(1) if (re.search(r"[\\^_{}]", m.group(1)) or (m.group(1) == m.group(1).strip() and not re.fullmatch(r"\d[\d,.]*", m.group(1)))) else m.group(0), t, flags=re.S)   # "$5 and $20" stays money
     t = re.sub(r"\\\((.+?)\\\)|\\\[(.+?)\\\]", lambda m: m.group(1) or m.group(2), t, flags=re.S)
     t = re.sub(r"\\frac\{([^{}]*)\}\{([^{}]*)\}", r"(\1)/(\2)", t)
     t = re.sub(r"\\text\{([^{}]*)\}|\\mathrm\{([^{}]*)\}", lambda m: m.group(1) or m.group(2), t)

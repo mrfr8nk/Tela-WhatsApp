@@ -89,8 +89,11 @@ def _parallel(jobs: list, workers_: int | None = None, tolerate: bool = False) -
 
 
 # ---- project ---------------------------------------------------------------------------------------------------------
+MATH = ("MATHS AND SCIENCE NOTATION: write every formula, equation, fraction, root, power, Greek letter, unit expression and chemical formula in LaTeX between "
+        "dollar signs: inline $x^2 + 3x - 4 = 0$, $\\frac{a}{b}$, $\\sqrt{x}$, $\\mathrm{H_2O}$, $\\ce{2H2 + O2 -> 2H2O}$; stand-alone equations in $$ ... $$. "
+        "Never use Unicode superscripts or ASCII like x^2 outside dollar signs. A plain money amount is written \\$5 or '5 dollars', never with a bare $.")
 FMT = ("STRICT FORMATTING: plain text only (no markdown symbols like # ** __ |). Lists use the bullet character •. Full sentences, at least 3 per "
-       "paragraph. No greetings, sign-offs or commentary; content only.")
+       "paragraph. No greetings, sign-offs or commentary; content only. " + MATH)
 STAGES = [
     ("STAGE 1: PROBLEM IDENTIFICATION", 5, """1.1 Description of the Problem
 [4-5 sentences: a real, specific problem for the school/community tied to the subject; who is affected, where, why it matters]
@@ -250,7 +253,7 @@ def _plain_to_md(t: str) -> str:
 def notebook_pdf(student: dict, board: str, subject: str, topic: str) -> Path:
     grade = student.get("grade") or "Form 4"
     system = (f"You are an expert {board} {subject} teacher writing exam-focused revision notes. Zimbabwe uses Forms 1-6. "
-              "Use markdown headings (##, ###), bullet lists, small tables, worked examples and exam tips. Be accurate and concise; no filler.")
+              "Use markdown headings (##, ###), bullet lists, small tables, worked examples and exam tips. Be accurate and concise; no filler. " + MATH)
     try:
         outline = llm.complete(system, f"List 5 to 7 section titles (one per line, no numbering, no extra text) for revision notes on '{topic}' in {subject} "
                                f"({board}, {grade}). Order them logically.", fast=True)
@@ -307,7 +310,7 @@ def quiz_questions(subject: str, topic: str, grade: str, n: int = 5) -> list[dic
     data = llm.complete_json(
         "You write accurate multiple-choice quiz questions for Zimbabwean students (ZIMSEC syllabus). Exactly one option is correct. "
         'Return a JSON array of objects: {"question": str, "options": [4 short strings], "answer": 0-3 index of the correct option, "explanation": 1-2 sentences}. '
-        "Keep every option under 70 characters. Shuffle the position of the correct answer.",
+        "Keep every option under 70 characters. Shuffle the position of the correct answer. This is shown in WhatsApp: plain text with Unicode maths (x², √, ÷, π), never LaTeX or dollar signs.",
         f"Subject: {subject}. Topic: {topic or 'general revision'}. Level: {grade}. Number of questions: {n}.")
     out = []
     for q in data if isinstance(data, list) else data.get("questions", []):

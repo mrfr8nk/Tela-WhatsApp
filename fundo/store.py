@@ -4,6 +4,7 @@ Replaces the original MongoDB (one file, no external service, nothing to pay for
 read-modify-write runs under one re-entrant lock.
 """
 import json
+import os
 import re
 import secrets
 import sqlite3
@@ -26,6 +27,34 @@ USER_DEFAULTS = {
     "last_active": 0.0, "last_reengage": 0.0, "blocked": 0, "uploads_approved": 0, "uploads_rewarded": 0, "joined_at": 0.0, "usage": "{}",
 }
 _JSON = {"referred_users", "usage"}
+
+
+CDN_URL = os.getenv("CDN_URL", "https://mrfranko-cdn.hf.space").rstrip("/")
+OLD_CDN_HOSTS = {h.strip().lower() for h in os.getenv("CDN_OLD_HOSTS", "media.mrfrankofc.gleeze.com").split(",") if h.strip()}
+
+
+def fix_url(url: str) -> str:
+    """Library links saved with a dead CDN domain (anything on *.gleeze.com or CDN_OLD_HOSTS) are pointed at the live CDN. Same path, new host."""
+    from urllib.parse import urlsplit, urlunsplit
+    if not url:
+        return url
+    u, new = urlsplit(url), urlsplit(CDN_URL)
+    host = (u.hostname or "").lower()
+    if host in OLD_CDN_HOSTS or host.endswith(".gleeze.com") or host == "gleeze.com":
+        return urlunsplit((new.scheme, new.netloc, u.path, u.query, u.fragment))
+    return url
+
+
+def migrate_urls() -> int:
+    """One-off repair of stored links (runs at startup and after every Mongo pull); changed rows are mirrored back to MongoDB."""
+    with _lock, _db() as db:
+        rows = db.execute("SELECT id, url FROM materials WHERE url<>''").fetchall()
+        fixed = [(fix_url(r["url"]), r["id"]) for r in rows if fix_url(r["url"]) != r["url"]]
+        for new, mid in fixed:
+            db.execute("UPDATE materials SET url=? WHERE id=?", (new, mid))
+    for _, mid in fixed:
+        mongo.push("material", mid)
+    return len(fixed)
 
 
 def norm_level(x: str) -> str:
@@ -86,6 +115,7 @@ def _db() -> sqlite3.Connection:
     if _first_init:
         _first_init = False
         mongo.restore_if_empty()          # fresh server / wiped disk: pull everything back from MongoDB once
+        migrate_urls()                    # old dead-domain links -> live CDN
     return db
 
 
@@ -233,7 +263,7 @@ def add_report(phone: str, text: str) -> int:
 # ---- materials library ---------------------------------------------------------------------------------------------
 def add_material(**f) -> int | None:
     """None if a file with the same hash is already in the library."""
-    f = {**f, "level": norm_level(f.get("level", "")) or str(f.get("level", ""))}
+    f = {**f, "level": norm_level(f.get("level", "")) or str(f.get("level", "")), "url": fix_url(f.get("url", ""))}
     cols = ("category", "board", "level", "grade", "subject", "year", "paper", "title", "file", "sha256", "uploader", "status", "url", "ref")
     with _lock, _db() as db:
         try:

@@ -281,6 +281,8 @@ def pull(only: tuple[str, ...] = ("users", "materials", "questions", "payments",
     if "flags" in only:
         for d in db["fundo_flags"].find({}):
             store.set_flag(d["_id"], d.get("value"))
+    if "materials" in only:
+        store.migrate_urls()
     return n
 
 

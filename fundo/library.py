@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import time
 import shutil
 from pathlib import Path
 
@@ -60,26 +61,32 @@ def path_of(m: dict) -> Path:
     if dest.is_file() and dest.stat().st_size:
         return dest
     last = None
-    for attempt in range(2):                         # the CDN is a sleeping HF Space: the first request can take a minute to wake it
-        try:
-            with requests.get(m["url"], stream=True, timeout=(15, 90)) as r:
-                r.raise_for_status()
-                tmp, size = dest.with_suffix(dest.suffix + ".part"), 0
-                with open(tmp, "wb") as f:
-                    for chunk in r.iter_content(1 << 16):
-                        size += len(chunk)
-                        if size > MAX_BYTES * 2:
-                            tmp.unlink(missing_ok=True)
-                            raise ValueError("file too big")
-                        f.write(chunk)
-            tmp.replace(dest)
-            return dest
-        except (requests.RequestException, OSError) as e:
-            last = e
+    urls = list(dict.fromkeys([store.fix_url(m["url"]), m["url"]]))          # corrected CDN link first, the stored one as a fallback
+    for attempt in range(3):
+        for url in urls:
+            try:
+                with requests.get(url, stream=True, timeout=(15, 90)) as r:
+                    r.raise_for_status()
+                    if "text/html" in r.headers.get("Content-Type", "").lower():      # a sleeping/booting HF Space answers with an HTML page
+                        raise OSError("CDN is waking up")
+                    tmp, size = dest.with_suffix(dest.suffix + ".part"), 0
+                    with open(tmp, "wb") as f:
+                        for chunk in r.iter_content(1 << 16):
+                            size += len(chunk)
+                            if size > MAX_BYTES * 2:
+                                tmp.unlink(missing_ok=True)
+                                raise ValueError("file too big")
+                            f.write(chunk)
+                tmp.replace(dest)
+                return dest
+            except (requests.RequestException, OSError) as e:
+                last = e
+        if attempt < 2:
+            time.sleep(5 * (attempt + 1))                                         # give a cold-starting Space time to come up
     raise RuntimeError(f"CDN download failed: {last}")
 
 
-CDN_URL = os.getenv("CDN_URL", "https://mrfranko-cdn.hf.space").rstrip("/")
+CDN_URL = store.CDN_URL
 CDN_API_KEY = os.getenv("CDN_API_KEY", "")            # the upload key; read-only access (downloads) needs none
 
 
@@ -161,8 +168,13 @@ def guess_meta(filename: str, caption: str = "", ai: str = "") -> dict:
         cat = next((k for k, rx in (("marking", r"mark(ing)?[ _-]?scheme|\bms\b"), ("syllabus", r"syllabus"), ("textbook", r"textbook|book"), ("paper", r"paper|exam|p[1-6]\b|20\d\d")) if re.search(rx, text)), "notes")
     year = str(meta.get("year") or (re.search(r"(19|20)\d\d", text) or [""])[0] or "")
     board = str(meta.get("board") or ("Cambridge" if re.search(r"cambridge|igcse|caie", text) else "ZIMSEC"))
+    sess = re.search(r"\b(june|jun|november|nov|march|mar|may|october|oct|february|feb|january|jan|mid[- ]?year|end[- ]?of[- ]?year)\b", text)
+    pm = re.search(r"\b(?:p|paper)[ _-]?([1-6])\b", text)
+    paper = str(meta.get("paper") or (f"P{pm.group(1)}" if pm else ""))
+    auto_title = " ".join(x for x in ((sess.group(1).title() if sess else ""), year, paper) if x) if (sess and year) else ""
+    meta["title"] = meta.get("title") or auto_title or Path(filename).stem
     return {"category": cat, "board": board, "level": store.norm_level(meta.get("level") or "") or store.norm_level(text), "subject": str(meta.get("subject") or "").strip()[:60],
-            "year": year, "paper": str(meta.get("paper") or "")[:30], "title": str(meta.get("title") or Path(filename).stem)[:90]}
+            "year": year, "paper": paper[:30], "title": str(meta.get("title") or Path(filename).stem)[:90]}
 
 
 def add_upload(phone: str, src: Path, filename: str, meta: dict, owner_upload: bool = False) -> tuple[int | None, str]:

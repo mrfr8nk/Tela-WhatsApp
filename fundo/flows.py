@@ -23,6 +23,7 @@ MOCK_RX = re.compile(r"\b(mock|practice (exam|paper|test)|exam paper|test paper|
 GEN_RX = re.compile(r"\b(make|create|generate|set|prepare|build|compose|combine|write)\b|\bmock\b")
 BOOK_RX = re.compile(r"\b(books?|textbooks?|past ?papers?|papers?|marking ?schemes?|syllabus(es)?|notes|novels?|set ?books?|pdf)\b")
 VERB_RX = re.compile(r"\b(want|need|send|give|get|download|find|have|looking for|share|show|got)\b")
+MAT_SUBJECTS: dict = json.loads((Path(__file__).parent / "data" / "mat_subjects.json").read_text(encoding="utf-8"))
 SCHOOLS: list[str] = json.loads((Path(__file__).parent / "data" / "schools.json").read_text(encoding="utf-8"))
 STATE: dict[str, dict] = {}
 TTL = 900
@@ -347,38 +348,64 @@ def _subject_page(bot, chat, board, level, page):
 
 def _lib_subjects(bot, chat, cat, lvl, grade, page):
     """Subjects that have files for this category/level/grade; falls back to the syllabus subject list so students can still request one."""
-    subs = store.material_subjects(cat, lvl, grade or None)
-    from_db = bool(subs)
-    if not subs:
-        key = {"primary": "Primary", "olevel": "O-Level", "alevel": "A-Level"}[lvl]
-        subs = study.exam_subjects("ZIMSEC", key)
+    have = store.material_subjects(cat, lvl, grade or None)
+    from_db = bool(have)
+    full = MAT_SUBJECTS.get(lvl, [])                 # the old Fundo subject list for this level, so every subject is always reachable
+    low = {x.lower() for x in have}
+    subs = have + [x for x in full if x.lower() not in low]
     per = 9
     chunk = subs[page * per:(page + 1) * per]
-    rows = [(f"fd:lsub:{page * per + i}", x[:24]) for i, x in enumerate(chunk)]
+    rows = [(f"fd:lsub:{page * per + i}", ("✅ " if x.lower() in low else "") + x[:21]) for i, x in enumerate(chunk)]
     if (page + 1) * per < len(subs):
         rows.append((f"fd:lpg:{page + 1}", "More subjects ➡️"))
     _set(chat, "libbrowse", cat=cat, lvl=lvl, grade=grade, subjects=subs)
     where = f"{dict((k, lb) for k, lb, _ in study.LEVELS)[lvl]}{' · ' + grade if grade else ''}"
-    bot.wa.send_list(chat, f"📖 *{library.CATEGORIES.get(cat, cat)}* · {where}\n" + ("Pick a subject:" if from_db else "Nothing uploaded for this yet. Pick a subject and I'll request it for you:"), "Choose subject", rows)
+    bot.wa.send_list(chat, f"📖 *{library.CATEGORIES.get(cat, cat)}* · {where}\n" + ("Pick a subject (✅ = has files):" if from_db else "Nothing uploaded for this yet. Pick a subject and I'll request it for you:"), "Choose subject", rows)
 
 
-def _lib_files(bot, chat, s_, subject, offset):
-    rows = store.materials("approved", category=s_["cat"], level=s_["lvl"], grade=s_.get("grade") or None, subject=subject, limit=10, offset=offset)
-    _set(chat, "libbrowse", **{k: v for k, v in s_.items() if k not in ("step", "ts")}, subject=subject)
+def _lib_files(bot, chat, s_, subject, offset=0):
+    rows = store.materials("approved", category=s_["cat"], level=s_["lvl"], grade=s_.get("grade") or None, subject=subject, limit=150)
     if not rows:
         rid = store.add_request(chat, f"{s_['cat']} {s_['lvl']} {s_.get('grade', '')} {subject}".strip())
         notify_owners(f"📚 Material request #{rid} from {chat}: {s_['cat']} / {s_['lvl']} / {s_.get('grade') or 'any grade'} / {subject}\n/addurl or upload it, then /fulfil {rid}")
         return bot.reply(chat, f"🔎 No *{subject}* files here yet. I've asked the admin to add it (ref #{rid}) and I'll message you when it's ready.")
-    more = len(rows) == 10
-    show = rows[:9] if more else rows
-    items = [(f"fd:mat:{r['id']}", library.label(r) or "Material", f"{r['title']}"[:72]) for r in show]
-    if more:
-        items.append((f"fd:lmore:{offset + 9}", "More files ➡️"))
-    bot.wa.send_list(chat, f"📄 *{subject}*: tap the file you want:", "Files", items)
+    _lib_list(bot, chat, rows, f"📄 *{subject}* · {library.CATEGORIES.get(s_['cat'], s_['cat'])}", keep=s_)
 
 
-def _lib_list(bot, chat, rows):
-    bot.wa.send_list(chat, "Tap one to get the file:", "Results", [(f"fd:mat:{r['id']}", library.label(r) or "Material", f"{r['board']} {r['level']} {r['category']}".strip()[:70]) for r in rows[:10]])
+def _sort_key(r):
+    return (-int(re.sub(r"\D", "", str(r.get("year") or "0")) or 0), r.get("paper") or "", r.get("title") or "")
+
+
+def _lib_list(bot, chat, rows, heading: str = "📚 Here's what I found", keep: dict | None = None):
+    """Numbered list of EVERY matching resource (split across messages when long). The student replies with a number, or several."""
+    rows = sorted(rows, key=_sort_key)[:150]
+    lines = [f"*{i}.* {r['title'] or library.label(r)}" + (f" _({r['year']})_" if r["year"] and r["year"] not in (r["title"] or "") else "") for i, r in enumerate(rows, 1)]
+    chunks, cur = [], ""
+    for ln in lines:
+        if len(cur) + len(ln) > 3300:
+            chunks.append(cur)
+            cur = ""
+        cur += ln + "\n"
+    chunks.append(cur)
+    for i, c in enumerate(chunks):
+        bot.reply(chat, (f"{heading} ({len(rows)} files)\n\n" if i == 0 else "") + c.rstrip())
+    bot.reply(chat, "👆 Reply with the *number* to get the file (or several, like *1 3 5*). Send *menu* to go back.")
+    _set(chat, "libpick", ids=[r["id"] for r in rows], **{k: v for k, v in (keep or {}).items() if k not in ("step", "ts", "ids")})
+
+
+def _pick_numbers(bot, chat, text, s_) -> bool:
+    ids = s_["ids"]
+    nums = [int(n) for n in re.findall(r"\d+", text)]
+    good = [ids[n - 1] for n in dict.fromkeys(nums) if 1 <= n <= len(ids)]
+    if not good:
+        bot.reply(chat, f"Please reply with a number from 1 to {len(ids)}.")
+        return True
+    for mid in good[:5]:
+        _send_material(bot, chat, mid)
+    if len(good) > 5:
+        bot.reply(chat, "I sent the first 5. Reply with more numbers for the rest.")
+    _set(chat, "libpick", **{k: v for k, v in s_.items() if k not in ("step", "ts")})        # stay in the list so they can take another
+    return True
 
 
 def _send_material(bot, chat, mid: int):
@@ -471,8 +498,7 @@ def _book_request(bot, chat, text):
         return bot.reply(chat, "🔎 I don't have that in the library yet. I've sent your request to the admin (ref #%d) and I'll message you as soon as it's added." % rid)
     if len(rows) == 1 or library.label(rows[0]) != library.label(rows[1]) and rows[0]["title"] != rows[1]["title"] and _strong(text, rows[0]) and not _strong(text, rows[1]):
         return _send_material(bot, chat, rows[0]["id"])
-    bot.reply(chat, f"📚 I found {len(rows)} matches. Tap the one you want:")
-    _lib_list(bot, chat, rows)
+    _lib_list(bot, chat, rows, f"📚 I found matches for *{text[:40]}*")
 
 
 def _strong(text: str, r: dict) -> bool:
@@ -495,6 +521,7 @@ def _run_quiz(bot, chat, text):
     score = 0
     for i, q in enumerate(qs, 1):
         opts = [f"{'ABCD'[j]}" for j in range(4)]
+        q = {**q, "question": plain(q["question"]), "options": [plain(o) for o in q["options"]], "explanation": plain(q["explanation"])}
         r = ask.ask(chat, f"Q{i}/{len(qs)}: {q['question']}"[:900], opts, timeout=300, details=[o[:70] for o in q["options"]])
         if r.get("answer") is None:
             return bot.reply(chat, "⏱ Quiz stopped (no answer). Send *menu* → Flash quiz to try again.")
@@ -725,6 +752,11 @@ def handle(bot, m, text: str) -> bool:
     st0 = _state(chat)
     if low.isdigit() and st0 and st0["step"] == "menu" and 1 <= int(low) <= len(NUM_MENU):
         return action(bot, m, NUM_MENU[int(low) - 1][2])
+    if st0 and st0["step"] == "libpick" and not text.startswith("/"):
+        if re.fullmatch(r"[\d\s,.&and]+", low) and re.search(r"\d", low):
+            return _pick_numbers(bot, chat, text, st0)
+        STATE.pop(chat, None)                                       # anything else is a new request: fall through
+        st0 = None
     if len(text) < 140 and not text.startswith("/") and not (st0 and st0["step"] not in ("menu",)):
         if MOCK_RX.search(low) and GEN_RX.search(low):
             if _guard(bot, chat, "mock"):
@@ -775,7 +807,7 @@ def handle(bot, m, text: str) -> bool:
             _set(chat, "pay", plan=s["plan"])
             _run_pay(bot, chat, text, s["plan"])
         elif step in ("libsearch", "libbrowse"):
-            rows = [r for r in library.smart_search(text, 20) if not s.get("cat") or r["category"] == s["cat"]][:10]
+            rows = [r for r in library.smart_search(text, 80) if not s.get("cat") or r["category"] == s["cat"]][:60]
             _set(chat, "libbrowse", **{k: v for k, v in s.items() if k not in ("step", "ts")})
             if rows:
                 _lib_list(bot, chat, rows)
