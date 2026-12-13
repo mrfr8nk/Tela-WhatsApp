@@ -24,6 +24,8 @@ AGENT_BUILDER_MIN_PLAN = os.getenv("AGENT_BUILDER_MIN_PLAN", "PRO").upper()
 PAYNOW_ID = os.getenv("PAYNOW_ID", "")
 PAYNOW_KEY = os.getenv("PAYNOW_KEY", "")
 PAYNOW_AUTH_EMAIL = os.getenv("PAYNOW_AUTH_EMAIL", "")
+PAY_ECOCASH_NUMBER = os.getenv("PAY_ECOCASH_NUMBER", "")   # manual payments: where students send money
+PAY_ACCOUNT_NAME = os.getenv("PAY_ACCOUNT_NAME", "")
 BOT_PHONE = os.getenv("BOT_PHONE", "")          # the bot's WhatsApp number (digits), used for invite links
 TIMEZONE = os.getenv("TIMEZONE", "Africa/Harare")
 

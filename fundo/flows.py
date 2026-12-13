@@ -5,6 +5,7 @@
 """
 import json
 import re
+from types import SimpleNamespace as NS
 import tempfile
 import threading
 import time
@@ -13,11 +14,15 @@ from pathlib import Path
 import wa
 import wa_state
 from agent import ask, vision
-from settings import BOT_PHONE, OWNER_IDS, norm_id
+from settings import BOT_PHONE, DATA_DIR, OWNER_IDS, PAY_ACCOUNT_NAME, PAY_ECOCASH_NUMBER, norm_id
 
-from . import library, media, payments, plans, send, store, study, theme
+from . import bank, library, media, mongo, payments, plans, send, store, study, theme
 from .textclean import plain
 
+MOCK_RX = re.compile(r"\b(mock|practice (exam|paper|test)|exam paper|test paper|exam for)\b")
+GEN_RX = re.compile(r"\b(make|create|generate|set|prepare|build|compose|combine|write)\b|\bmock\b")
+BOOK_RX = re.compile(r"\b(books?|textbooks?|past ?papers?|papers?|marking ?schemes?|syllabus(es)?|notes|novels?|set ?books?|pdf)\b")
+VERB_RX = re.compile(r"\b(want|need|send|give|get|download|find|have|looking for|share|show|got)\b")
 SCHOOLS: list[str] = json.loads((Path(__file__).parent / "data" / "schools.json").read_text(encoding="utf-8"))
 STATE: dict[str, dict] = {}
 TTL = 900
@@ -29,7 +34,7 @@ MENU_ROWS = [
     ("fd:library", "Library", "Papers, syllabuses, textbooks"), ("fd:voice", "Voice reply", "I read my answer out"),
     ("fd:build", "Build apps", "Websites and apps (Pro)"), ("fd:account", "Account and plans", "Usage, upgrade, invite"),
 ]
-OWNER_CMDS = {"stats", "broadcast", "grant", "gift", "block", "unblock", "unlimited", "pending", "approve", "reject", "users"}
+OWNER_CMDS = {"payments", "approvepay", "rejectpay", "addurl", "importjson", "importmongo", "syncmongo", "index", "bank", "requests", "fulfil", "stats", "broadcast", "grant", "gift", "block", "unblock", "unlimited", "pending", "approve", "reject", "users"}
 USER_CMDS = {"plans", "upgrade", "usage", "invite", "redeem", "support", "speak", "about", "account", "profile", "cancel", "fd"}
 
 
@@ -49,14 +54,59 @@ def _set(chat, step, **kw):
     STATE[chat] = {"step": step, "ts": time.time(), **kw}
 
 
-def send_menu(bot, chat, intro: str = "What would you like to do? Or just type your question.") -> None:
-    bot.wa.send_list(chat, f"🤖 *{theme.NAME}*\n{intro}", "Open menu", MENU_ROWS, title="Fundo menu")
+NUM_MENU = [  # (number shown to the student, action)
+    ("💬", "Chat with Fundo AI", "chat"), ("🖼️", "Generate images", "image"), ("📚", "Full project PDF (ZIMSEC)", "project"), ("📓", "AI Notebook (revision notes)", "notebook"),
+    ("🎓", "Mock exam generator", "mock"), ("❓", "Flash quiz", "quiz"), ("📖", "Study materials library", "library"), ("📜", "Syllabuses", "lib:syllabus"),
+    ("📄", "Past exam papers", "lib:paper"), ("✅", "Marking schemes", "lib:marking"), ("📘", "Textbooks", "lib:textbook"), ("🎧", "Voice reply", "voice"),
+    ("💻", "Build apps and run code", "build"), ("📊", "Usage and credits", "usage"), ("⬆️", "Upgrade plan", "upgrade"), ("👤", "Account and settings", "account"),
+    ("📤", "Upload materials (earn rewards)", "upload"), ("ℹ️", "About", "about")]
+
+
+def menu_text(intro: str = "") -> str:
+    lines = [f"*{theme.NAME}* — {theme.TAGLINE}", intro or "Reply with a *number*, tap the menu, or just type what you need.", ""]
+    lines += [f"*{i}.* {ic} {name}" for i, (ic, name, _) in enumerate(NUM_MENU, 1)]
+    lines += ["", "💡 _Try: \"send me the Form 3 maths textbook\" or \"mock exam maths paper 1 algebra\"_"]
+    return "\n".join(lines)[:1020]
+
+
+def send_menu(bot, chat, intro: str = "") -> None:
+    _set(chat, "menu")
+    bot.wa.send_list(chat, menu_text(intro), "Open menu", MENU_ROWS, title="Fundo menu")
+
+
+def notify_owners(text: str) -> None:
+    try:
+        from bot import current_bot
+        b = current_bot()
+    except Exception as e:  # noqa: BLE001
+        return print(f"[fundo] no bot to notify owners: {e!r}")
+    for o in owners():
+        try:
+            b.deliver(o, text)
+        except Exception as e:  # noqa: BLE001
+            print(f"[fundo] owner notify failed: {e!r}")
+
+
+def limit_reply(bot, chat, msg: str) -> None:
+    bot.reply(chat, msg)
+    try:
+        bot.wa.send_buttons(chat, "Keep going without waiting:", [("fd:upgrade", "⬆️ Upgrade"), ("fd:invite", "🎁 Invite friends"), ("fd:plans", "⭐ Compare plans")])
+    except Exception as e:  # noqa: BLE001
+        print(f"[fundo] limit buttons failed: {e!r}")
+
+
+def after_chat(bot, chat) -> None:
+    """After a counted chat: warn FREE students when they are nearly out."""
+    w = plans.low_usage_warning(chat)
+    if w:
+        bot.reply(chat, w)
+        bot.wa.send_buttons(chat, "Upgrade in one minute:", [("fd:upgrade", "⬆️ Upgrade"), ("fd:invite", "🎁 Earn free chats")])
 
 
 def _guard(bot, chat, feature) -> bool:
     ok, msg = plans.check(chat, feature)
     if not ok:
-        bot.reply(chat, msg)
+        limit_reply(bot, chat, msg)
     return ok
 
 
@@ -165,8 +215,15 @@ def action(bot, m, act: str) -> bool:
             bot.reply(chat, f"{'📚' if act == 'project' else '📓'} Send the *subject and topic*, like: *{ex}*\n(For Cambridge, add the word Cambridge.)")
     elif act == "mock":
         if _guard(bot, chat, "mock"):
-            _set(chat, "mock_board")
-            bot.wa.send_buttons(chat, "🎓 Which exam board?", [(f"fd:mb:{b}", b) for b in study.boards()][:3])
+            bot.wa.send_buttons(chat, "🎓 *Mock exam generator*\nI combine real past-paper questions into one exam, with a marking scheme.\n\n"
+                                      "✍️ Describe it (e.g. _Maths paper 1, algebra and graphs, 50 marks_) or pick from the lists.",
+                                [("fd:mockreq", "✍️ Describe it"), ("fd:mockpick", "📋 Pick from list")])
+    elif act == "mockreq":
+        _set(chat, "mockreq")
+        bot.reply(chat, "✍️ Tell me the exam you want: *subject, paper, topics, marks*. Example:\n_Physics paper 2, electricity and waves, 60 marks_\n(Add *Cambridge* or *A level* if needed.)")
+    elif act == "mockpick":
+        _set(chat, "mock_board")
+        bot.wa.send_buttons(chat, "🎓 Which exam board?", [(f"fd:mb:{b}", b) for b in study.boards()][:3])
     elif act == "quiz":
         _set(chat, "quiz")
         bot.reply(chat, "❓ Send the *subject and topic* for your quiz, like: *Mathematics - Algebra*")
@@ -176,10 +233,9 @@ def action(bot, m, act: str) -> bool:
         _set(chat, "speak")
         bot.reply(chat, "🎧 Send the text you want me to read out, or just ask me a question and add *voice* at the end.")
     elif act == "build":
-        if plans.builder_allowed(chat):
-            bot.reply(chat, "💻 App builder unlocked. Tell me what to build (e.g. *a website for my school's maths club*) and I'll build it and send you a live link.")
-        else:
-            bot.reply(chat, "💻 Building apps and running code is part of the *PRO* plan ($10/month).\nSend *plans* to see everything.")
+        extra = "" if plans.builder_allowed(chat) else "\n🔒 Live preview links and web browsing are part of *PRO* ($10/month): send *plans*."
+        bot.reply(chat, "💻 *Build apps and run code.* Tell me what you need (e.g. _a website for my school's maths club_, _convert this file_, _a script that marks my quiz_) "
+                        "and I'll do it and send you the result." + extra)
     elif act in ("account", "usage"):
         bot.reply(chat, plans.usage_text(chat))
         bot.wa.send_buttons(chat, "What next?", [("fd:plans", "⭐ Plans"), ("fd:invite", "🎁 Invite friends"), ("fd:upgrade", "⬆️ Upgrade")])
@@ -192,8 +248,19 @@ def action(bot, m, act: str) -> bool:
     elif act.startswith("buy:"):
         plan = act[4:]
         if plan in plans.PLANS and plans.PLANS[plan]["price"]:
-            _set(chat, "pay", plan=plan)
-            bot.reply(chat, f"💳 *{plan}* costs ${plans.PLANS[plan]['price']}. Send the *EcoCash number* to pay from (e.g. 0771234567). I'll send a payment prompt to that phone.")
+            if payments.enabled():
+                _set(chat, "pay", plan=plan)
+                bot.wa.send_buttons(chat, f"💳 *{plan}* — ${plans.PLANS[plan]['price']} for 30 days.\nSend the *EcoCash number* to pay from (e.g. 0771234567) and I'll push the payment prompt to that phone.\n\n"
+                                          "Prefer to pay manually and send proof?", [(f"fd:manual:{plan}", "📸 Send proof instead")])
+            else:
+                action(bot, m, f"manual:{plan}")
+    elif act.startswith("manual:"):
+        plan = act[7:]
+        if plan in plans.PLANS and plans.PLANS[plan]["price"]:
+            _set(chat, "proof", plan=plan)
+            to = (f"EcoCash *{PAY_ECOCASH_NUMBER}*" + (f" ({PAY_ACCOUNT_NAME})" if PAY_ACCOUNT_NAME else "")) if PAY_ECOCASH_NUMBER else "the number the admin gives you (send *support*)"
+            bot.reply(chat, f"💳 *{plan}* — ${plans.PLANS[plan]['price']} for 30 days.\n\n1️⃣ Send ${plans.PLANS[plan]['price']} to {to}\n2️⃣ Send me the *screenshot of the payment* here\n"
+                            "3️⃣ The admin checks it and activates your plan (usually within a few minutes).\n\nSend *cancel* to stop.")
     elif act == "invite":
         code = store.new_referral_code(chat)
         link = f"https://wa.me/{BOT_PHONE}?text={code}" if BOT_PHONE else ""
@@ -297,27 +364,65 @@ def _run_project(bot, chat, text, kind):
     _deliver(bot, chat, path, f"{'📚 Your project is ready!' if kind == 'project' else '📓 Your revision notes are ready!'}\n{theme.SIGNATURE}")
 
 
-def _deliver(bot, chat, path, caption):
+def _deliver(bot, chat, path, caption, kind: str = "pdf"):
     try:
         send.file(chat, path, caption)
     except wa.WAError as e:
-        bot.reply(chat, "⚠️ I couldn't deliver the file: " + str(e)[:120])
+        return bot.reply(chat, "⚠️ I couldn't deliver the file: " + str(e)[:120])
+    nudge = plans.upsell_text(store.user(chat), kind)
+    if nudge:
+        bot.wa.send_buttons(chat, nudge, [("fd:upgrade", "⬆️ Upgrade"), ("fd:plans", "⭐ Compare plans")])
 
 
-def _run_mock(bot, m, s, paper):
+def _run_mock(bot, m, s, paper, spec=None):
     chat = m.chat_id
     STATE.pop(chat, None)
     if not _guard(bot, chat, "mock"):
         return
-    _busy(bot, chat, f"🎓 Setting your {s['subject']} {paper.get('name', '')} paper… about a minute.")
+    _busy(bot, chat, f"🎓 Building your {s['subject']} exam from past-paper questions… a few seconds.")
     try:
-        q, ms = study.mock_exam_pdf(store.user(chat), s["board"], s["level"], s["subject"], paper)
+        q, ms, info = study.mock_exam_pdf(store.user(chat), s["board"], s["level"], s["subject"], paper, spec=spec)
     except Exception as e:  # noqa: BLE001
         print(f"[study] mock failed: {e!r}")
         return bot.reply(chat, f"⚠️ I couldn't finish that: {e}")
     plans.consume(chat, "mock")
-    _deliver(bot, chat, q, f"🎓 Question paper\n{theme.SIGNATURE}")
-    _deliver(bot, chat, ms, "✅ Marking scheme (no peeking until you're done!)")
+    src = (f"{info['from_bank']} real past-paper questions" if info["from_bank"] else "no past-paper questions on this yet")
+    note = f"{src}" + (f" + {info['generated']} written by Fundo AI" if info["generated"] else "")
+    _deliver(bot, chat, q, f"🎓 Question paper · {info['n']} questions · {info['total']} marks\n_{note}_\n{theme.SIGNATURE}", "mock")
+    _deliver(bot, chat, ms, "✅ Marking scheme (no peeking until you're done!)", "mock")
+
+
+def _run_mockreq(bot, m, text):
+    chat = m.chat_id
+    STATE.pop(chat, None)
+    u = store.user(chat)
+    lvl = {"primary": "Primary", "alevel": "A-Level"}.get(u["level_type"], "O-Level")
+    spec = bank.parse_request(text, {"level": lvl, "board": "ZIMSEC", "subject": ""})
+    real = bank.match_subject(str(spec.get("subject", "")), spec["board"], spec["level"])
+    if not real:
+        subs = ", ".join(study.exam_subjects(spec["board"], spec["level"])[:25])
+        _set(chat, "mockreq")
+        return bot.reply(chat, f"🤔 I couldn't match that subject for {spec['board']} {spec['level']}. Try again with one of: {subs}")
+    _run_mock(bot, m, {"board": spec["board"], "level": spec["level"], "subject": real}, None, spec=spec)
+
+
+def _book_request(bot, chat, text):
+    """Deterministic 'I want this book/paper': search the library, send the match or list matches, else log a request."""
+    rows = library.smart_search(text, 10)
+    if not rows:
+        rid = store.add_request(chat, text)
+        notify_owners(f"📚 Material request #{rid} from {chat}: {text[:200]}\nAdd it with /addurl or by uploading, then /fulfil {rid}")
+        return bot.reply(chat, "🔎 I don't have that in the library yet. I've sent your request to the admin (ref #%d) and I'll message you as soon as it's added." % rid)
+    if len(rows) == 1 or library.label(rows[0]) != library.label(rows[1]) and rows[0]["title"] != rows[1]["title"] and _strong(text, rows[0]) and not _strong(text, rows[1]):
+        return _send_material(bot, chat, rows[0]["id"])
+    bot.reply(chat, f"📚 I found {len(rows)} matches. Tap the one you want:")
+    _lib_list(bot, chat, rows)
+
+
+def _strong(text: str, r: dict) -> bool:
+    words = [w for w in re.findall(r"[a-z0-9]+", text.lower()) if len(w) > 2 and w not in library._STOP]
+    hay = " ".join(str(r.get(k, "")) for k in ("title", "subject", "year", "level", "grade")).lower()
+    return bool(words) and all(w in hay for w in words)
 
 
 def _run_quiz(bot, chat, text):
@@ -377,8 +482,8 @@ def _run_pay(bot, chat, text, plan):
     num = "0" + num[-9:]
     ok, msg, pay = payments.start(chat, plan, num)
     if not ok:
-        STATE.pop(chat, None)
-        return bot.reply(chat, "⚠️ " + msg)
+        bot.reply(chat, "⚠️ " + msg + "\nNo problem, you can pay manually and send proof instead.")
+        return action(bot, NS(chat_id=chat), f"manual:{plan}")
     STATE.pop(chat, None)
     bot.reply(chat, f"📲 Check your phone ({num}) and enter your EcoCash PIN to pay ${plans.PLANS[plan]['price']}. I'll confirm here as soon as it goes through.")
     payments.watch(pay["id"], chat, plan, pay["poll_url"], bot.deliver)
@@ -411,6 +516,8 @@ def _upload(bot, m, media_info) -> bool:
         return True
     if is_owner:
         bot.reply(chat, f"✅ Added to the library (#{mid}): {meta['title']}")
+        if meta["category"] == "paper":
+            bank.index_in_background(mid)
     else:
         bot.reply(chat, "📥 Thanks! Your upload is waiting for approval. You'll get a reward after every 3 approved uploads.")
         for o in owners():
@@ -428,6 +535,60 @@ def admin(bot, m, cmd: str, arg: str) -> None:
         for u in us:
             by[u["plan"]] = by.get(u["plan"], 0) + 1
         bot.reply(chat, f"📊 *Fundo stats*\nStudents: {len(us)}\nPlans: {by}\nLibrary: {store.count_materials()}\nPaid payments: {len(store.payments('paid'))}\nUnlimited-for-all: {plans.unlimited_for_all()}")
+    elif cmd == "payments":
+        rows = store.payments("proof")
+        bot.reply(chat, "\n".join(f"#{p['id']} {p['phone']} {p['plan']} ${p['amount']}" for p in rows) or "No payment proofs waiting.")
+    elif cmd in ("approvepay", "rejectpay"):
+        p = store.payment(int(args[0])) if args and args[0].isdigit() else None
+        if not p or p["status"] not in ("proof", "pending"):
+            return bot.reply(chat, "No waiting payment with that id.")
+        if cmd == "approvepay":
+            store.set_payment(p["id"], "paid")
+            u = plans.activate(p["phone"], p["plan"])
+            bot.reply(chat, f"✅ #{p['id']} approved: {p['phone']} is on {p['plan']}.")
+            bot.deliver(p["phone"], f"✅ *Payment confirmed!* You're on *{p['plan']}* until {plans.fmt_date(u['plan_expires_at'])}. 💳 +{plans.PLAN_CREDITS[p['plan']]:,} credits added. Thank you! 🔥")
+        else:
+            store.set_payment(p["id"], "rejected")
+            why = " ".join(args[1:]) or "we couldn't see the payment"
+            bot.reply(chat, f"❌ #{p['id']} rejected.")
+            bot.deliver(p["phone"], f"❌ We couldn't confirm your payment ({why}). Send *upgrade* to try again, or *support* to talk to us.")
+    elif cmd == "addurl":
+        parts = [x.strip() for x in arg.split("|")]
+        if len(parts) < 7:
+            return bot.reply(chat, "Usage: /addurl category|board|level|subject|year|title|url\ncategory: syllabus, paper, marking, textbook, notes")
+        meta = dict(zip(("category", "board", "level", "subject", "year", "title"), parts[:6]))
+        mid = library.add_url(meta, parts[6])
+        bot.reply(chat, f"✅ Added #{mid}." if mid else "Could not add (duplicate?).")
+        if mid and meta["category"] == "paper":
+            bank.index_in_background(mid)
+    elif cmd == "importjson":
+        try:
+            rows = json.loads(arg)
+            bot.reply(chat, f"✅ Imported {library.import_json(rows if isinstance(rows, list) else [rows])} files.")
+        except ValueError:
+            bot.reply(chat, "Usage: /importjson [{\"category\":\"paper\",\"board\":\"ZIMSEC\",\"level\":\"olevel\",\"subject\":\"Maths\",\"year\":\"2022\",\"title\":\"...\",\"url\":\"https://...\"}]")
+    elif cmd == "importmongo":
+        if not mongo.enabled():
+            return bot.reply(chat, "Set MONGODB_URI first.")
+        bot.reply(chat, f"✅ Imported {mongo.pull()} records from MongoDB (students, library, questions). Existing rows were kept.")
+    elif cmd == "syncmongo":
+        bot.reply(chat, f"☁️ Queued {mongo.push_all()} records to MongoDB." if mongo.enabled() else "Set MONGODB_URI first.")
+    elif cmd == "index":
+        if args and args[0].isdigit():
+            bot.reply(chat, f"🧠 Indexed {bank.index_material(int(args[0]))} questions.")
+        else:
+            bot.reply(chat, "🧠 Indexing all papers in the background…")
+            threading.Thread(target=lambda: bank._safe(bank.index_all), daemon=True).start()
+    elif cmd == "bank":
+        bot.reply(chat, f"🧠 Question bank: {store.count_questions()} questions · library {store.count_materials()}")
+    elif cmd == "requests":
+        rows = store.requests()
+        bot.reply(chat, "\n".join(f"#{r['id']} {r['phone']}: {r['text']}" for r in rows) or "No open requests.")
+    elif cmd == "fulfil":
+        r = store.close_request(int(args[0])) if args and args[0].isdigit() else None
+        if r:
+            bot.reply(chat, f"✅ #{r['id']} closed.")
+            bot.deliver(r["phone"], f"📚 Good news! What you asked for ({r['text'][:80]}) is now in the library. Just ask me for it again and I'll send it.")
     elif cmd == "users":
         bot.reply(chat, "\n".join(f"{u['phone']} · {u['name'] or '-'} · {u['plan']} · {u['grade'] or '-'}" for u in store.users(30)) or "No students yet.")
     elif cmd == "broadcast":
@@ -469,6 +630,8 @@ def admin(bot, m, cmd: str, arg: str) -> None:
         if not mat:
             return bot.reply(chat, "No such upload.")
         bot.reply(chat, f"✅ #{args[0]} {cmd}d.")
+        if cmd == "approve" and mat["category"] == "paper":
+            bank.index_in_background(mat["id"])
         if cmd == "approve":
             note = plans.reward_upload(mat["uploader"])
             bot.deliver(mat["uploader"], f"✅ Your upload *{mat['title']}* was approved and is now in the library. Thank you!" + (f"\n{note}" if note else ""))
@@ -503,6 +666,17 @@ def handle(bot, m, text: str) -> bool:
         if onboarding(bot, chat, text, act):
             return True
         return action(bot, m, act)
+    st0 = _state(chat)
+    if low.isdigit() and st0 and st0["step"] == "menu" and 1 <= int(low) <= len(NUM_MENU):
+        return action(bot, m, NUM_MENU[int(low) - 1][2])
+    if len(text) < 140 and not text.startswith("/") and not (st0 and st0["step"] not in ("menu",)):
+        if MOCK_RX.search(low) and GEN_RX.search(low):
+            if _guard(bot, chat, "mock"):
+                _run_mockreq(bot, m, text)
+            return True
+        if BOOK_RX.search(low) and VERB_RX.search(low) and not GEN_RX.search(low.replace("get", "").replace("give", "")):
+            _book_request(bot, chat, text)
+            return True
     if low in ("cancel", "/cancel"):
         STATE.pop(chat, None)
         bot.reply(chat, "👌 Cancelled.")
@@ -545,12 +719,19 @@ def handle(bot, m, text: str) -> bool:
             _set(chat, "pay", plan=s["plan"])
             _run_pay(bot, chat, text, s["plan"])
         elif step == "libsearch":
-            rows = library.search(text, s.get("cat"))
+            rows = [r for r in library.smart_search(text, 20) if not s.get("cat") or r["category"] == s["cat"]][:10]
             _set(chat, "libsearch", cat=s.get("cat"))
             if rows:
                 _lib_list(bot, chat, rows)
             else:
-                bot.reply(chat, "🔎 Nothing found yet. Try a different word, or upload it yourself from the library menu.")
+                _book_request(bot, chat, text)
+        elif step == "mockreq":
+            _run_mockreq(bot, m, text)
+        elif step == "proof":
+            _set(chat, "proof", plan=s["plan"])
+            bot.reply(chat, "📸 Please send the payment *screenshot* (photo or PDF). Send *cancel* to stop.")
+        elif step == "menu":
+            return False
         else:
             return False
         return True
@@ -562,7 +743,37 @@ def handle_media(bot, m) -> bool:
     s = _state(m.chat_id)
     if s and s["step"] == "upload" and m.media and m.media.get("kind") in ("document", "image"):
         return _upload(bot, m, m.media)
+    if s and s["step"] == "proof" and m.media and m.media.get("kind") in ("document", "image"):
+        return _proof(bot, m, s["plan"])
+    cap = (m.text or "").lower()
+    if m.media and m.media.get("kind") == "image" and re.search(r"\b(paid|payment|proof|ecocash|receipt)\b", cap):
+        bot.reply(m.chat_id, "📸 Thanks! To activate your plan, send *upgrade*, choose the plan, then send the screenshot again.")
+        return True
     return False
+
+
+def _proof(bot, m, plan) -> bool:
+    chat = m.chat_id
+    STATE.pop(chat, None)
+    try:
+        data, mime = bot.wa.download_media(m.media["id"], 10 * 1024 * 1024)
+    except Exception as e:  # noqa: BLE001
+        bot.reply(chat, f"⚠️ I couldn't download the screenshot ({str(e)[:60]}). Please send it again.")
+        _set(chat, "proof", plan=plan)
+        return True
+    d = DATA_DIR / "proofs"
+    d.mkdir(parents=True, exist_ok=True)
+    f = d / f"proof_{chat}_{int(time.time())}{'.pdf' if 'pdf' in mime else '.png' if 'png' in mime else '.jpg'}"
+    f.write_bytes(data)
+    pid = store.add_payment(chat, f"MANUAL-{chat}-{int(time.time())}", plan, plans.PLANS[plan]["price"], "manual", "", status="proof", proof_file=f.name, note=(m.text or "")[:200])
+    u = store.user(chat)
+    for o in owners():
+        try:
+            send.file(o, f, f"💳 Payment proof #{pid}: {u['name'] or m.name} ({chat}) wants *{plan}* (${plans.PLANS[plan]['price']}).\n/approvepay {pid}   or   /rejectpay {pid} <reason>")
+        except Exception as e:  # noqa: BLE001
+            bot.deliver(o, f"💳 Payment proof #{pid} from {chat} for {plan} (could not forward the image: {str(e)[:60]}). /approvepay {pid}")
+    bot.reply(chat, f"✅ Got it! Proof #{pid} is with the admin. You'll get a message here as soon as your *{plan}* plan is active.")
+    return True
 
 
 def onboarding_on() -> bool:

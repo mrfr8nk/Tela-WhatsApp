@@ -145,7 +145,11 @@ def limit_message(u: dict, feature: str) -> str:
     when = "today" if per == "d" else "this month"
     reset = "Resets at midnight (Harare time)." if per == "d" else f"Resets {fmt_date(u['next_reset'])}." if u["next_reset"] else ""
     nxt = next_plan(u["plan"])
-    up = f"\n\n⬆️ Upgrade to *{nxt}* for more — send *plans*." if nxt else ""
+    up = ""
+    if nxt:
+        np_ = PLANS[nxt]
+        up = (f"\n\n💎 *{nxt}* (${np_['price']}/month) gives you {_fmt(np_['chat'][0])} chats, {_fmt(np_['image'][0])} images, "
+              f"{_fmt(np_['pdf'][0])} PDFs and {_fmt(np_['mock'][0])} mock exams. Tap *Upgrade* below, it takes a minute with EcoCash.")
     return (f"⚠️ You have used all your *{LABEL.get(feature, feature)}* for {when} on the *{u['plan']}* plan ({int(n)}). {reset}"
             f"\n\n🎁 Tip: invite friends with *invite* to earn bonus chats, images and PDFs.{up}")
 
@@ -271,3 +275,31 @@ def plans_text() -> str:
                    + (" · 💻 App builder" if p["builder"] else ""))
         out.append("")
     return "\n".join(out).strip()
+
+
+PERKS = {"STARTER": "2,000 chats a month, 200 images, 3 project PDFs and 10 mock exams", "BASIC": "9,000 chats, 600 images, 10 project PDFs and 20 mock exams a month",
+         "PRO": "30,000 chats, 1,500 images, 50 PDFs, 50 mock exams, live app previews and web browsing", "PREMIUM": "everything unlimited"}
+
+
+def upsell_text(u: dict, after: str = "") -> str | None:
+    """Short, honest 'what you'd get' nudge for FREE students (None for paid plans). Rate-limited to once per 30 minutes."""
+    if u["plan"] != "FREE" or now() - (u["last_reengage"] or 0) < 1800:
+        return None
+    store.update(u["phone"], last_reengage=now())
+    pick = "STARTER" if after in ("pdf", "mock") else "BASIC"
+    return (f"💎 *Want more of this?* {pick} (${PLANS[pick]['price']}/month) gives {PERKS[pick]}. "
+            "PRO ($10) adds live app previews and browsing. Free students get 25 chats, 3 images and 1 PDF a day.")
+
+
+def low_usage_warning(phone: str) -> str | None:
+    """On FREE, warn once a day when 5 chats or fewer are left."""
+    u = refresh(phone)
+    if u["plan"] != "FREE" or is_owner(phone) or unlimited_for_all():
+        return None
+    left = remaining(u, "chat")
+    usage = u["usage"]
+    if 0 < left <= 5 and not usage["d"].get("warned"):
+        usage["d"]["warned"] = 1
+        store.update(phone, usage=usage)
+        return f"⚠️ Only *{int(left)} chats* left today on the FREE plan. STARTER ($1) gives you 2,000 a month."
+    return None

@@ -46,7 +46,69 @@ def count_download(phone: str, mid: int) -> None:
 
 
 def path_of(m: dict) -> Path:
-    return DIR / m["file"]
+    """Local file for a material; CDN-hosted ones (url only) are downloaded on first use and cached."""
+    if m.get("file") and (DIR / m["file"]).is_file():
+        return DIR / m["file"]
+    if not m.get("url"):
+        raise FileNotFoundError("material has no file")
+    import requests
+    DIR.mkdir(parents=True, exist_ok=True)
+    ext = Path(m["url"].split("?")[0]).suffix.lower()
+    ext = ext if ext in (".pdf", ".docx", ".pptx", ".jpg", ".jpeg", ".png", ".epub", ".zip") else ".pdf"
+    dest = DIR / f"cdn_{m['id']}{ext}"
+    if dest.is_file() and dest.stat().st_size:
+        return dest
+    with requests.get(m["url"], stream=True, timeout=60) as r:
+        r.raise_for_status()
+        tmp, size = dest.with_suffix(dest.suffix + ".part"), 0
+        with open(tmp, "wb") as f:
+            for chunk in r.iter_content(1 << 16):
+                size += len(chunk)
+                if size > MAX_BYTES * 2:
+                    tmp.unlink(missing_ok=True)
+                    raise ValueError("file too big")
+                f.write(chunk)
+    tmp.replace(dest)
+    return dest
+
+
+def add_url(meta: dict, url: str, status: str = "approved") -> int | None:
+    """Register a CDN/Mongo-hosted file (no download until someone asks for it)."""
+    return store.add_material(**meta, url=url, status=status, uploader=meta.get("uploader", "owner"))
+
+
+def import_json(rows: list[dict]) -> int:
+    """Bulk import: [{category, board, level, grade, subject, year, paper, title, url}] -> approved library entries."""
+    n = 0
+    for r in rows:
+        if not r.get("url") or not r.get("title"):
+            continue
+        meta = {k: str(r.get(k, "")) for k in ("category", "board", "level", "grade", "subject", "year", "paper", "title")}
+        meta["category"] = meta["category"] if meta["category"] in CATEGORIES else "notes"
+        meta["board"] = meta["board"] or "ZIMSEC"
+        if add_url(meta, r["url"]):
+            n += 1
+    return n
+
+
+_STOP = {"the", "a", "an", "of", "for", "me", "i", "want", "need", "please", "send", "get", "give", "book", "textbook", "pdf", "paper", "past", "and", "on", "in", "to", "my"}
+
+
+def smart_search(q: str, limit: int = 10) -> list[dict]:
+    """Forgiving search: every meaningful word must hit title/subject/year/board/level, falling back to ANY word, best matches first."""
+    words = [w for w in re.findall(r"[a-z0-9]+", q.lower()) if w not in _STOP and len(w) > 1]
+    if not words:
+        return store.materials("approved", limit=limit)
+    rows = store.materials("approved", limit=500)
+    scored = []
+    for r in rows:
+        hay = " ".join(str(r.get(k, "")) for k in ("title", "subject", "year", "board", "level", "grade", "paper", "category")).lower()
+        hits = sum(w in hay for w in words)
+        if hits:
+            scored.append((hits, r["downloads"], r))
+    scored.sort(key=lambda t: (-t[0], -t[1]))
+    best = scored[0][0] if scored else 0
+    return [r for h, _, r in scored if h >= max(1, best - (1 if best > 2 else 0))][:limit]
 
 
 def guess_meta(filename: str, caption: str = "", ai: str = "") -> dict:

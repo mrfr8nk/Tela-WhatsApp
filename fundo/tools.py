@@ -4,7 +4,7 @@ from context import current_chat_id
 
 from . import library, media, plans, send, store, study
 
-HEAVY = {"shell", "project", "process", "preview", "browser", "create_tool", "delete_tool", "meowdl_download"}  # need the builder plan
+HEAVY = {"preview", "browser", "create_tool", "delete_tool"}   # PRO features (shell, code and projects are open to every plan)
 
 
 def _chat():
@@ -68,19 +68,19 @@ def make_mock_exam_pdf(a):
     c, err = _gate("mock")
     if err:
         return err
-    board, level, subject = a.get("board", "ZIMSEC"), a.get("level", "O-Level"), a["subject"]
-    subs = {s.lower(): s for s in study.exam_subjects(board, level)}
-    real = subs.get(subject.lower())
+    from . import bank
+    board = "Cambridge" if str(a.get("board", "")).lower().startswith("cam") else "ZIMSEC"
+    level = a.get("level") or "O-Level"
+    real = bank.match_subject(a["subject"], board, level)
     if not real:
-        return {"error": f"Unknown subject for {board} {level}. Available: {', '.join(sorted(subs.values()))}"}
-    papers = study.exam_papers(board, level, real)
-    paper = next((p for p in papers if a.get("paper", "").lower() in p.get("name", "").lower()), papers[0] if papers else {"name": "Paper 1", "marks": 100})
+        return {"error": f"Unknown subject for {board} {level}. Available: {', '.join(study.exam_subjects(board, level))}"}
+    spec = {"topics": a.get("topics") or [], "marks": a.get("marks") or 0, "mcq_only": bool(a.get("mcq_only")), "paper": a.get("paper", "")}
     try:
-        q, s = study.mock_exam_pdf(store.user(c), board, level, real, paper)
+        q, s, info = study.mock_exam_pdf(store.user(c), board, level, real, spec=spec)
     except Exception as e:  # noqa: BLE001
         return {"error": str(e)}
     plans.consume(c, "mock")
-    return _send(c, q, "🎓 Question paper") or _send(c, s, "✅ Marking scheme") or {"ok": True}
+    return _send(c, q, "🎓 Question paper") or _send(c, s, "✅ Marking scheme") or {"ok": True, **info}
 
 
 def quiz(a):
@@ -120,9 +120,21 @@ def speak(a):
 
 
 def library_search(a):
-    rows = library.search(a.get("query", ""), a.get("category"), 8)
+    rows = library.smart_search(a.get("query", ""), 8)
+    if a.get("category"):
+        rows = [r for r in rows if r["category"] == a["category"]] or rows
     return {"results": [{"id": r["id"], "title": r["title"], "category": r["category"], "board": r["board"], "subject": r["subject"], "year": r["year"]} for r in rows]
-            or "nothing found; suggest the student uploads it from the library menu"}
+            or "nothing found: call request_material so the admin can add it"}
+
+
+def request_material(a):
+    c = _chat()
+    if not c:
+        return {"error": "No active chat"}
+    rid = store.add_request(c, a.get("description", ""))
+    from . import flows
+    flows.notify_owners(f"📚 Material request #{rid} from {c}: {a.get('description', '')[:200]}\nAdd it with /addurl or by uploading, then /fulfil {rid}")
+    return {"ok": True, "request_id": rid, "note": "Tell the student the admin has been notified and they'll get a message when it is added."}
 
 
 def library_send(a):
@@ -154,17 +166,19 @@ TOOLS = {
                             {"subject": {"type": "string"}, "topic": {"type": "string"}}, ["subject"]), make_project_pdf),
     "make_notebook_pdf": (_s("make_notebook_pdf", "Write exam-board revision notes on a topic as a PDF and send it.",
                              {"board": {"type": "string", "enum": ["ZIMSEC", "Cambridge"]}, "subject": {"type": "string"}, "topic": {"type": "string"}}, ["subject", "topic"]), make_notebook_pdf),
-    "make_mock_exam_pdf": (_s("make_mock_exam_pdf", "Create a mock exam paper and marking scheme (two PDFs) for a ZIMSEC/Cambridge subject and send them.",
+    "make_mock_exam_pdf": (_s("make_mock_exam_pdf", "Create ONE mock exam (and marking scheme) combining real past-paper questions from the question bank, filled up by AI when the bank is short. Sent as two PDFs.",
                               {"board": {"type": "string", "enum": ["ZIMSEC", "Cambridge"]}, "level": {"type": "string", "enum": ["Primary", "O-Level", "A-Level"]},
-                               "subject": {"type": "string"}, "paper": {"type": "string", "description": "e.g. 'Paper 1'"}}, ["subject"]), make_mock_exam_pdf),
+                               "subject": {"type": "string"}, "paper": {"type": "string", "description": "e.g. 'Paper 1'"},
+                               "topics": {"type": "array", "items": {"type": "string"}}, "marks": {"type": "integer"}, "mcq_only": {"type": "boolean"}}, ["subject"]), make_mock_exam_pdf),
     "quiz": (_s("quiz", "Run an interactive multiple-choice quiz (tap-to-answer) with scoring.", {"subject": {"type": "string"}, "topic": {"type": "string"},
                                                                                                 "count": {"type": "integer"}}, ["subject"]), quiz),
     "speak": (_s("speak", "Read text aloud as a WhatsApp voice note.", {"text": {"type": "string"}}, ["text"]), speak),
     "library_search": (_s("library_search", "Search the materials library (past papers, syllabuses, marking schemes, textbooks, notes).",
                           {"query": {"type": "string"}, "category": {"type": "string", "enum": list(library.CATEGORIES)}}), library_search),
+    "request_material": (_s("request_material", "Ask the admin to add a book/paper/syllabus that is not in the library yet.", {"description": {"type": "string"}}, ["description"]), request_material),
     "library_send": (_s("library_send", "Send a library file (id from library_search) to the student.", {"id": {"type": "integer"}}, ["id"]), library_send),
     "my_account": (_s("my_account", "Show the student's plan, remaining usage, bonuses and credits.", {}), my_account),
 }
 
-KEYWORDS = (r"image|picture|draw|poster|project|notebook|notes|revision|mock|exam|paper|quiz|test me|practice|voice|read (it )?out|speak|audio|library|"
+KEYWORDS = (r"book|send me|i want|i need|find me|scheme|image|picture|draw|poster|project|notebook|notes|revision|mock|exam|paper|quiz|test me|practice|voice|read (it )?out|speak|audio|library|"
             r"syllabus|marking|textbook|past paper|plan|credit|usage|limit|account|upgrade")

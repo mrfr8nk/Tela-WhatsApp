@@ -11,9 +11,12 @@ import time
 
 from settings import DATA_DIR
 
+from . import mongo
+
 DB = DATA_DIR / "fundo.db"
 _lock = threading.RLock()
 _ready = False
+_first_init = False
 
 USER_DEFAULTS = {
     "plan": "FREE", "credits": 0, "name": "", "email": "", "age": "", "school": "", "level_type": "", "level_label": "", "grade": "",
@@ -25,7 +28,7 @@ _JSON = {"referred_users", "usage"}
 
 
 def _db() -> sqlite3.Connection:
-    global _ready
+    global _ready, _first_init
     db = sqlite3.connect(DB, timeout=10)
     db.row_factory = sqlite3.Row
     if not _ready:
@@ -43,12 +46,27 @@ def _db() -> sqlite3.Connection:
                 CREATE TABLE IF NOT EXISTS flags (key TEXT PRIMARY KEY, value TEXT);
                 CREATE TABLE IF NOT EXISTS reports (id INTEGER PRIMARY KEY AUTOINCREMENT, phone TEXT, text TEXT, ts REAL);
                 CREATE INDEX IF NOT EXISTS idx_users_ref ON users(referral_code);
+                CREATE TABLE IF NOT EXISTS questions (id INTEGER PRIMARY KEY AUTOINCREMENT, board TEXT, level TEXT, subject TEXT, year TEXT, paper TEXT,
+                    qnum INTEGER DEFAULT 0, text TEXT, qtype TEXT DEFAULT 'structured', a TEXT DEFAULT '', b TEXT DEFAULT '', c TEXT DEFAULT '',
+                    d TEXT DEFAULT '', answer TEXT DEFAULT '', explanation TEXT DEFAULT '', marks INTEGER DEFAULT 1, topic TEXT DEFAULT '',
+                    source INTEGER DEFAULT 0, sig TEXT UNIQUE);
+                CREATE TABLE IF NOT EXISTS requests (id INTEGER PRIMARY KEY AUTOINCREMENT, phone TEXT, text TEXT, status TEXT DEFAULT 'open', ts REAL);
             """)
+            for table, col in (("materials", "url TEXT DEFAULT ''"), ("materials", "ref TEXT DEFAULT ''"), ("payments", "proof_file TEXT DEFAULT ''"),
+                               ("payments", "note TEXT DEFAULT ''")):
+                try:
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN {col}")
+                except sqlite3.OperationalError:
+                    pass
             try:
                 DB.chmod(0o600)
             except OSError:
                 pass
             _ready = True
+            _first_init = True
+    if _first_init:
+        _first_init = False
+        mongo.restore_if_empty()          # fresh server / wiped disk: pull everything back from MongoDB once
     return db
 
 
@@ -89,6 +107,7 @@ def update(phone: str, **fields) -> None:
     with _lock, _db() as db:
         db.execute("INSERT OR IGNORE INTO users (phone, joined_at) VALUES (?, ?)", (str(phone), time.time()))
         db.execute(f"UPDATE users SET {', '.join(f'{k}=?' for k in fields)} WHERE phone=?", (*vals, str(phone)))
+    mongo.push("user", str(phone))
 
 
 def add(phone: str, **deltas) -> None:
@@ -96,6 +115,7 @@ def add(phone: str, **deltas) -> None:
     with _lock, _db() as db:
         db.execute("INSERT OR IGNORE INTO users (phone, joined_at) VALUES (?, ?)", (str(phone), time.time()))
         db.execute(f"UPDATE users SET {', '.join(f'{k}={k}+?' for k in deltas)} WHERE phone=?", (*deltas.values(), str(phone)))
+    mongo.push("user", str(phone))
 
 
 def users(limit: int = 0) -> list[dict]:
@@ -122,15 +142,24 @@ def new_referral_code(phone: str) -> str:
 
 
 # ---- payments ------------------------------------------------------------------------------------------------------
-def add_payment(phone, reference, plan, amount, method, poll_url) -> int:
+def add_payment(phone, reference, plan, amount, method, poll_url, status: str = "pending", proof_file: str = "", note: str = "") -> int:
     with _lock, _db() as db:
-        return db.execute("INSERT INTO payments (phone, reference, plan, amount, method, poll_url, created) VALUES (?,?,?,?,?,?,?)",
-                          (phone, reference, plan, amount, method, poll_url, time.time())).lastrowid
+        pid = db.execute("INSERT INTO payments (phone, reference, plan, amount, method, poll_url, status, proof_file, note, created) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                         (phone, reference, plan, amount, method, poll_url, status, proof_file, note, time.time())).lastrowid
+    mongo.push("payment", pid)
+    return pid
+
+
+def payment(pid: int) -> dict | None:
+    with _lock, _db() as db:
+        r = db.execute("SELECT * FROM payments WHERE id=?", (int(pid),)).fetchone()
+    return dict(r) if r else None
 
 
 def set_payment(pid: int, status: str) -> None:
     with _lock, _db() as db:
         db.execute("UPDATE payments SET status=? WHERE id=?", (status, pid))
+    mongo.push("payment", pid)
 
 
 def payments(status: str | None = None) -> list[dict]:
@@ -144,6 +173,7 @@ def make_gift(plan: str, max_uses: int = 1, code: str | None = None) -> str:
     code = (code or "".join(secrets.choice("ABCDEFGHJKLMNPQRSTUVWXYZ23456789") for _ in range(8))).upper()
     with _lock, _db() as db:
         db.execute("INSERT OR REPLACE INTO gifts (code, plan, max_uses, used_by, created) VALUES (?,?,?,?,?)", (code, plan, max(1, max_uses), "[]", time.time()))
+    mongo.push("gift", code)
     return code
 
 
@@ -159,7 +189,8 @@ def redeem_gift(code: str, phone: str) -> tuple[str | None, str]:
         if len(used) >= r["max_uses"]:
             return None, "This gift code has already been fully redeemed."
         db.execute("UPDATE gifts SET used_by=? WHERE code=?", (json.dumps(used + [phone]), r["code"]))
-        return r["plan"], "ok"
+    mongo.push("gift", r["code"])
+    return r["plan"], "ok"
 
 
 # ---- flags / reports -----------------------------------------------------------------------------------------------
@@ -172,6 +203,7 @@ def flag(key: str, default=None):
 def set_flag(key: str, value) -> None:
     with _lock, _db() as db:
         db.execute("INSERT OR REPLACE INTO flags (key, value) VALUES (?,?)", (key, json.dumps(value)))
+    mongo.push("flag", key)
 
 
 def add_report(phone: str, text: str) -> int:
@@ -182,13 +214,15 @@ def add_report(phone: str, text: str) -> int:
 # ---- materials library ---------------------------------------------------------------------------------------------
 def add_material(**f) -> int | None:
     """None if a file with the same hash is already in the library."""
-    cols = ("category", "board", "level", "grade", "subject", "year", "paper", "title", "file", "sha256", "uploader", "status")
+    cols = ("category", "board", "level", "grade", "subject", "year", "paper", "title", "file", "sha256", "uploader", "status", "url", "ref")
     with _lock, _db() as db:
         try:
-            return db.execute(f"INSERT INTO materials ({', '.join(cols)}, created) VALUES ({', '.join('?' * len(cols))}, ?)",
-                              (*[f.get(c, "") for c in cols], time.time())).lastrowid
+            mid = db.execute(f"INSERT INTO materials ({', '.join(cols)}, created) VALUES ({', '.join('?' * len(cols))}, ?)",
+                             (*[f.get(c, "") or (None if c == "sha256" else "") for c in cols], time.time())).lastrowid
         except sqlite3.IntegrityError:
             return None
+    mongo.push("material", mid)
+    return mid
 
 
 def material(mid: int) -> dict | None:
@@ -219,6 +253,7 @@ def materials(status: str = "approved", category: str | None = None, board: str 
 def set_material_status(mid: int, status: str) -> None:
     with _lock, _db() as db:
         db.execute("UPDATE materials SET status=? WHERE id=?", (status, int(mid)))
+    mongo.push("material", int(mid))
 
 
 def bump_download(mid: int) -> None:
@@ -229,3 +264,92 @@ def bump_download(mid: int) -> None:
 def count_materials() -> dict:
     with _lock, _db() as db:
         return {r["status"]: r["n"] for r in db.execute("SELECT status, COUNT(*) n FROM materials GROUP BY status")}
+
+
+# ---- question bank ---------------------------------------------------------------------------------------------------
+def add_question(**q) -> int | None:
+    import hashlib
+    sig = hashlib.sha1((f"{q.get('subject','')}|{q.get('year','')}|{q.get('paper','')}|{q.get('qnum',0)}|" + (q.get('text') or '')[:200]).lower().encode()).hexdigest()
+    cols = ("board", "level", "subject", "year", "paper", "qnum", "text", "qtype", "a", "b", "c", "d", "answer", "explanation", "marks", "topic", "source")
+    with _lock, _db() as db:
+        try:
+            qid = db.execute(f"INSERT INTO questions ({', '.join(cols)}, sig) VALUES ({', '.join('?' * len(cols))}, ?)",
+                             (*[q.get(c, 0 if c in ("qnum", "marks", "source") else "") for c in cols], sig)).lastrowid
+        except sqlite3.IntegrityError:
+            return None
+    mongo.push("question", qid)
+    return qid
+
+
+def questions(subject: str | None = None, level: str | None = None, board: str | None = None, topic: str | None = None,
+              qtype: str | None = None, year: str | None = None, limit: int = 200) -> list[dict]:
+    where, args = ["1=1"], []
+    if subject:
+        where.append("LOWER(subject) LIKE ?")
+        args.append(f"%{subject.lower()}%")
+    for col, val in (("level", level), ("board", board), ("qtype", qtype), ("year", year)):
+        if val:
+            where.append(f"LOWER({col})=LOWER(?)")
+            args.append(val)
+    if topic:
+        where.append("(LOWER(topic) LIKE ? OR LOWER(text) LIKE ?)")
+        args += [f"%{topic.lower()}%"] * 2
+    with _lock, _db() as db:
+        rows = db.execute(f"SELECT * FROM questions WHERE {' AND '.join(where)} ORDER BY RANDOM() LIMIT ?", (*args, limit)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def count_questions(subject: str | None = None) -> int:
+    with _lock, _db() as db:
+        if subject:
+            return db.execute("SELECT COUNT(*) FROM questions WHERE LOWER(subject) LIKE ?", (f"%{subject.lower()}%",)).fetchone()[0]
+        return db.execute("SELECT COUNT(*) FROM questions").fetchone()[0]
+
+
+def question(qid: int) -> dict | None:
+    with _lock, _db() as db:
+        r = db.execute("SELECT * FROM questions WHERE id=?", (int(qid),)).fetchone()
+    return dict(r) if r else None
+
+
+# ---- requests ("I want this book") ------------------------------------------------------------------------------------
+def add_request(phone: str, text: str) -> int:
+    with _lock, _db() as db:
+        return db.execute("INSERT INTO requests (phone, text, ts) VALUES (?,?,?)", (phone, text[:300], time.time())).lastrowid
+
+
+def requests(status: str = "open", limit: int = 30) -> list[dict]:
+    with _lock, _db() as db:
+        return [dict(r) for r in db.execute("SELECT * FROM requests WHERE status=? ORDER BY id DESC LIMIT ?", (status, limit)).fetchall()]
+
+
+def close_request(rid: int) -> dict | None:
+    with _lock, _db() as db:
+        r = db.execute("SELECT * FROM requests WHERE id=?", (int(rid),)).fetchone()
+        db.execute("UPDATE requests SET status='done' WHERE id=?", (int(rid),))
+    return dict(r) if r else None
+
+
+# ---- raw access for the Mongo mirror ---------------------------------------------------------------------------------
+def raw(table: str, key_col: str, key) -> dict | None:
+    with _lock, _db() as db:
+        r = db.execute(f"SELECT * FROM {table} WHERE {key_col}=?", (key,)).fetchone()
+    return _row(r) if table == "users" else (dict(r) if r else None)
+
+
+def count(table: str) -> int:
+    with _lock, _db() as db:
+        return db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+
+
+def put_raw(table: str, row: dict) -> None:
+    """Insert/replace a whole row (restore from Mongo). Unknown keys are ignored."""
+    with _lock, _db() as db:
+        cols = [r[1] for r in db.execute(f"PRAGMA table_info({table})")]
+        row = {k: (json.dumps(v) if k in _JSON and not isinstance(v, str) else v) for k, v in row.items() if k in cols}
+        db.execute(f"INSERT OR REPLACE INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", list(row.values()))
+
+
+def materials_all() -> list[dict]:
+    with _lock, _db() as db:
+        return [dict(r) for r in db.execute("SELECT * FROM materials").fetchall()]

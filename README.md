@@ -2,7 +2,7 @@
 
 One bot that combines **Fundo AI** (the Zimbabwean student assistant: plans, credits, ZIMSEC project PDFs, mock exams, library, EcoCash payments)
 with the **Tela agent** (tools, app builder, shell, browser, memory, scheduler, Gemini vision) on the **official WhatsApp Business Cloud API**.
-Python, one process, SQLite (no MongoDB). 151 automated tests pass without any API keys or Meta account.
+Python, one process, SQLite (no MongoDB). the automated tests pass without any API keys or Meta account.
 
 ## What students get
 | Feature | How |
@@ -32,10 +32,22 @@ Owners (numbers in `OWNER_IDS`) are never limited and get: `/stats /users /broad
 Required: `WA_ACCESS_TOKEN`, `WA_PHONE_NUMBER_ID`, `WA_VERIFY_TOKEN`, `WA_APP_SECRET`. Needed for the AI: `AGNES_API_KEYS` (chat, agent) and `GEMINI_API_KEYS` (vision, voice notes, image generation, text to speech).
 Recommended: `OWNER_IDS` (your number), `BOT_PHONE` (invite links). Optional: `PAYNOW_ID`, `PAYNOW_KEY` (EcoCash), `ALLOWED_NUMBERS`, `WA_REMINDER_TEMPLATE`. See `.env.example`.
 
+
+## v2 additions
+- **MongoDB persistence.** Set `MONGODB_URI` (or the old `MONGO_URI`) with a **new** password. SQLite stays the fast working store; every change is mirrored to MongoDB in the background, and an empty server restores itself from MongoDB at startup. It uses the original Fundo collections and field names (`users`, `materials`, `examquestions`) so your existing students, library and question bank load as they are. Owner commands: `/importmongo` (pull everything in), `/syncmongo` (push everything out).
+- **Library with CDN links.** Materials can be a CDN/Mongo `url` (downloaded on first request, then cached) or an uploaded file. Add with `/addurl category|board|level|subject|year|title|url`, `/importjson [...]`, uploads, or `/importmongo`. Students just say *"send me the Form 3 maths textbook"* or *"I want the 2022 physics paper 2"* and get the file; if it isn't there a request goes to the admin (`/requests`, `/fulfil <id>`) and the student is told when it is added.
+- **Mock exams from real papers.** Papers in the library are indexed into a question bank (`/index all`, or automatic on approval). A student asks for *"mock exam physics paper 2, electricity, 60 marks"* and gets ONE exam that combines real past-paper questions on those topics, topped up by AI only when the bank is short, plus a marking scheme. The caption says how many questions were real.
+- **Pro-style PDFs:** cover, running header, "Page x of y", section banners, exam tip boxes, exam layout with candidate box, instructions, ruled answer space and separate marking scheme. All parts of a project are written in parallel with the poster, so it is much faster.
+- **Payments by proof.** If Paynow is off or fails, the student pays to `PAY_ECOCASH_NUMBER`, sends the screenshot, and you get it with `/approvepay <id>` or `/rejectpay <id> <reason>` (`/payments` lists waiting ones).
+- **Plans that sell themselves, honestly:** limit messages show what the next plan gives, one nudge after each deliverable for FREE students (max one per 30 min), a warning at 5 chats left, referral and upload rewards.
+- **Shell and code for every plan.** Only live preview links, browsing and creating custom tools stay on PRO (`AGENT_BUILDER_MIN_PLAN`). The agent still runs sandboxed unless you switch an owner to unrestricted.
+- **Numbered menu** like the old bot (reply 1 to 18) plus the tap list.
+- **Fixed:** "Assistant tool call arguments must be valid JSON" (400). Cut-off tool calls are repaired before they are stored or sent, and a chat that was already poisoned drops its history and retries by itself, so no reset is needed.
+
 ## What changed from the old Fundo bot, and what is NOT verified
 - **Dead third-party APIs removed** (bk9, omegatech, pollinations, stacktoy workers, duckai, tmpfiles, nvidia, etc.). Text now uses Agnes, everything multimodal uses Gemini.
 - **AI song generator dropped**: it only worked through a dead API and there is no live replacement.
-- **Library starts empty.** The old file links were on dead hosts, so nothing could be carried over; upload files as the owner (they are approved at once) or let students upload.
+- **Library:** the old CDN host was dead when I checked, so no files came with this zip. If your MongoDB still holds the library, `/importmongo` brings the entries back; their `url`s must still work to be downloadable.
 - **Not tested against live services** (no keys or network were available while building): Gemini image generation and text to speech, and **Paynow EcoCash**. The Paynow call follows their documented remote-transaction API, but run a test payment in Paynow test mode before charging real money. Until `PAYNOW_ID`/`PAYNOW_KEY` are set, use gift codes and `/grant`.
 - Proactive messages (broadcasts, reminders, approvals) only reach people inside WhatsApp's 24 h window; others get them when they next write (or via `WA_REMINDER_TEMPLATE`). Automatic re-engagement nudges from the old bot were not ported for that reason.
 - **Security: the old Fundo zip contained a hard-coded MongoDB password and an admin username/password. None of it was copied here. Rotate the MongoDB password and the admin password now and remove them from that repo.**

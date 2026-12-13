@@ -118,11 +118,12 @@ def test_heavy_tools_locked_for_free_users_and_hidden(monkeypatch):
     p = phone()
     tok = current_chat_id.set(p)
     try:
-        assert "shell" not in tools.select("build me a website")
-        assert "LOCKED" in tools.execute("shell", {"command": "echo hi"})["error"]
+        assert "shell" in tools.select("build me a website")                       # shell is open to every plan
+        assert "preview" not in tools.select("build me a website with a live preview")
+        assert "LOCKED" in tools.execute("preview", {"action": "start"})["error"]
         assert {"make_project_pdf", "quiz"} <= tools.select("make me a quiz and a project")
         plans.activate(p, "PRO")
-        assert "shell" in tools.select("build me a website")
+        assert "preview" in tools.select("build me a website with a live preview")
     finally:
         current_chat_id.reset(tok)
 
@@ -162,14 +163,37 @@ def test_level_rules_follow_fundo():
     assert "BASIC" in study.level_rules("Form 1")[0] and study.level_rules("Form 6")[2] == "community"
 
 
-def test_mock_exam_makes_paper_and_scheme(monkeypatch, tmp_path):
-    stub_llm(monkeypatch, lambda s, u: "1. What is 2+2? [2]" if "question paper" in u and "Here is" not in u else "1. 4 [2]")
+def test_mock_exam_combines_bank_questions_then_fills_with_ai(monkeypatch, tmp_path):
+    def h(system, user):
+        if "Write the correct answer" in system or "correct answer / marking" in system:
+            return json.dumps({"1": "x=3 [2]", "2": "y [3]", "3": "z [3]", "4": "w [3]", "5": "v [2]"})
+        return json.dumps([{"text": f"AI question {i}", "marks": 5, "qtype": "structured", "answer": "model [5]"} for i in range(6)])
+    stub_llm(monkeypatch, h)
     monkeypatch.setattr(study, "OUT", tmp_path)
-    subs = study.exam_subjects("ZIMSEC", "O-Level")
-    assert "Mathematics" in subs and len(subs) > 20
-    paper = study.exam_papers("ZIMSEC", "O-Level", "Mathematics")[0]
-    q, s = study.mock_exam_pdf({"name": "T"}, "ZIMSEC", "O-Level", "Mathematics", paper)
-    assert q.is_file() and s.is_file() and q != s
+    subj = "Physics"
+    for i in range(1, 4):
+        store.add_question(board="ZIMSEC", level="O-Level", subject=subj, year="2022", paper="Paper 2", qnum=i, text=f"Past question {i} about electricity {uuid.uuid4().hex[:5]}",
+                           marks=4, topic="Electricity")
+    q, s_, info = study.mock_exam_pdf({"name": "T"}, "ZIMSEC", "O-Level", subj, spec={"topics": ["Electricity"], "marks": 20})
+    assert q.is_file() and s_.is_file() and info["from_bank"] >= 3 and info["generated"] >= 1 and 18 <= info["total"] <= 22
+    q2, _, info2 = study.mock_exam_pdf({"name": "T"}, "ZIMSEC", "O-Level", "Mathematics", spec={"marks": 20})
+    assert info2["from_bank"] == 0 and info2["generated"] >= 1                                       # empty bank: still works
+
+
+def test_bank_parse_request_and_subject_matching(monkeypatch):
+    from fundo import bank
+    stub_llm(monkeypatch, lambda s, u: json.dumps({"board": "Cambridge", "level": "A-Level", "subject": "maths", "paper": "Paper 1", "topics": ["algebra"], "marks": 50}))
+    spec = bank.parse_request("maths paper 1 algebra 50 marks cambridge a level", {"level": "O-Level", "board": "ZIMSEC", "subject": ""})
+    assert (spec["board"], spec["level"], spec["marks"]) == ("Cambridge", "A-Level", 50)
+    assert bank.match_subject("maths", "ZIMSEC", "O-Level") == "Mathematics"
+
+
+def test_exam_pdfs_look_like_exams(tmp_path):
+    qs = [{"n": 1, "text": "Solve 2x+3=9", "marks": 3, "qtype": "structured", "options": [], "answer": "x=3"},
+          {"n": 2, "text": "Capital?", "marks": 1, "qtype": "mcq", "options": ["Harare", "Bulawayo", "Mutare", "Gweru"], "answer": "A"}]
+    a = pdf.build_exam(tmp_path / "a.pdf", "ZIMSEC", "O-Level", "Maths", "Paper 1", "2h", 4, qs, "Ann")
+    b = pdf.build_exam(tmp_path / "b.pdf", "ZIMSEC", "O-Level", "Maths", "Paper 1", "2h", 4, qs, scheme=True)
+    assert a.read_bytes().startswith(b"%PDF") and b.read_bytes().startswith(b"%PDF")
 
 
 def test_quiz_questions_are_validated(monkeypatch):
@@ -349,3 +373,197 @@ def test_no_secrets_from_the_old_bot_are_shipped():
     blob = "".join(p.read_text(errors="ignore") for p in root.rglob("*") if p.is_file() and p.suffix in (".py", ".md", ".json", ".env", ".example", ".yaml", ".yml") and "tests" not in p.parts)
     for needle in ("darex@123", "darexmucheri", "cluster0.uwf6z"):
         assert needle not in blob
+
+
+# ---------------------------------------------------------------------------------------------- the "arguments must be valid JSON" bug
+def test_broken_tool_call_arguments_are_repaired_everywhere():
+    from agent import memory
+    assert memory.valid_args('{"a": 1}') == '{"a": 1}' and memory.valid_args('{"a": ') == "{}" and memory.valid_args("[1]") == "{}" and memory.valid_args(None) == "{}"
+    msgs = [{"role": "user", "content": "x"}, {"role": "assistant", "content": None, "tool_calls": [{"id": "1", "type": "function", "function": {"name": "shell", "arguments": '{"command": "ec'}}]},
+            {"role": "tool", "tool_call_id": "1", "content": "bad args"}]
+    fixed = memory.repair(msgs)
+    assert fixed[1]["tool_calls"][0]["function"]["arguments"] == "{}" and msgs[1]["tool_calls"][0]["function"]["arguments"].startswith('{"command')
+
+
+def test_poisoned_chat_heals_itself_without_reset(monkeypatch):
+    from agent import core, memory
+    chat = phone()
+    memory.append_many(chat, [{"role": "user", "content": "build"}, {"role": "assistant", "content": "old"}])
+    calls = {"n": 0}
+
+    def fake_call(messages, tools, model=None, patient=True):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("Error code: 400 - BadRequestError: Assistant tool call arguments must be valid JSON")
+        assert len(messages) == 2                                              # system + the user's message only: poisoned history dropped
+        return NS(content="All good now.", tool_calls=None)
+    monkeypatch.setattr(core, "_call_model", fake_call)
+    out = core.agent("hello again", chat, "Ann", route=False)
+    assert out == "All good now." and calls["n"] == 2
+
+
+# ---------------------------------------------------------------------------------------------- MongoDB mirror
+class FakeColl:
+    def __init__(self):
+        self.docs = {}
+
+    def replace_one(self, filt, doc, upsert=False):
+        key = next(iter(filt.values()))
+        self.docs[str(key)] = dict(doc)
+
+    def find(self, q):
+        return [{"_id": k, **v} if "_id" not in v else v for k, v in self.docs.items()]
+
+
+class FakeMongo(dict):
+    def __missing__(self, k):
+        self[k] = FakeColl()
+        return self[k]
+
+
+@pytest.fixture
+def fake_mongo(monkeypatch):
+    from fundo import mongo
+    db = FakeMongo()
+    monkeypatch.setattr(mongo, "_db", lambda: db)
+    monkeypatch.setattr(mongo, "URI", "mongodb://fake")
+    return db
+
+
+def test_mongo_mirrors_users_library_payments_and_restores(fake_mongo):
+    from fundo import mongo
+    p = phone()
+    plans.activate(p, "BASIC")
+    store.update(p, name="Tendai", grade="Form 3")
+    mid = store.add_material(category="paper", board="ZIMSEC", level="olevel", subject="Maths", year="2022", title="Maths P1 2022", url="https://cdn.example/x.pdf", status="approved")
+    pid = store.add_payment(p, "ref", "BASIC", 3, "manual", "", status="proof")
+    mongo.flush()
+    doc = fake_mongo["users"].docs[p]
+    assert doc["plan"] == "BASIC" and doc["name"] == "Tendai" and doc["credits"] == 1000 and doc["planExpiresAt"] is not None
+    mdoc = next(iter(fake_mongo["materials"].docs.values()))
+    assert mdoc["approved"] is True and mdoc["url"] == "https://cdn.example/x.pdf" and mdoc["level"] == "olevel"
+    assert str(pid) in fake_mongo["fundo_payments"].docs
+    # round trip: what comes back from Mongo equals what we stored
+    back = mongo.doc_to_user(doc)
+    assert back["plan"] == "BASIC" and back["usage"] == store.user(p)["usage"] and abs(back["plan_expires_at"] - store.user(p)["plan_expires_at"]) < 1
+
+
+def test_mongo_imports_old_fundo_documents(fake_mongo):
+    from fundo import mongo
+    old_user = {"_id": "u1", "phone": "263771110001", "plan": "PRO", "credits": 5000, "extraMessages": 7, "name": "Old Student", "grade": "Form 4", "welcomed": True,
+                "usage": {"chatToday": 4, "chatMonth": 90, "lastDayReset": "2026-12-01"}, "referredUsers": ["x"]}
+    old_mat = {"_id": "m1", "category": "marking_scheme", "level": "olevel", "grade": "Form 4", "subject": "Physics", "title": "Physics MS 2021", "url": "https://cdn.example/p.pdf", "approved": True}
+    old_q = {"_id": "q1", "subject": "Physics", "level": "O-Level", "questionText": "State Ohm's law in full", "marks": 2, "topic": "Electricity", "questionType": "structured", "year": 2021}
+    fake_mongo["users"].docs["u1"], fake_mongo["materials"].docs["m1"], fake_mongo["examquestions"].docs["q1"] = old_user, old_mat, old_q
+    assert mongo.pull(("users", "materials", "questions")) == 3
+    u = store.user("263771110001")
+    assert u["plan"] == "PRO" and u["extra_messages"] == 7 and u["welcomed"] == 1 and u["usage"]["m"]["chat"] == 90
+    m = next(x for x in store.materials("approved", subject="Physics") if x["title"] == "Physics MS 2021")
+    assert m["category"] == "marking" and m["url"].endswith("p.pdf") and m["ref"] == "m1"
+    assert any("Ohm" in q["text"] for q in store.questions(subject="Physics"))
+    assert mongo.pull(("users", "materials", "questions")) == 0                      # idempotent
+
+
+# ---------------------------------------------------------------------------------------------- library: CDN files, requests, natural language
+def test_cdn_material_downloads_on_first_use(monkeypatch, tmp_path):
+    monkeypatch.setattr(library, "DIR", tmp_path)
+    mid = store.add_material(category="textbook", board="ZIMSEC", level="olevel", subject="Biology", title=f"Biology Form 3 {uuid.uuid4().hex[:4]}", url="https://cdn.example/bio.pdf", status="approved")
+    import requests
+
+    class R:
+        def raise_for_status(self): pass
+        def iter_content(self, n): yield b"%PDF-1.4 fake"
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+    calls = []
+    monkeypatch.setattr(requests, "get", lambda url, **k: calls.append(url) or R())
+    m = store.material(mid)
+    f = library.path_of(m)
+    assert f.read_bytes().startswith(b"%PDF") and library.path_of(m) == f and len(calls) == 1      # cached afterwards
+
+
+def test_smart_search_is_forgiving():
+    tag = uuid.uuid4().hex[:6]
+    store.add_material(category="textbook", board="ZIMSEC", level="olevel", grade="Form 3", subject="Mathematics", title=f"Mathematics Form 3 Textbook {tag}", url="https://x/y.pdf", status="approved")
+    store.add_material(category="paper", board="ZIMSEC", level="olevel", subject="Mathematics", year="2021", title=f"Mathematics Paper 1 2021 {tag}", url="https://x/z.pdf", status="approved")
+    hits = library.smart_search(f"I want the maths form 3 textbook {tag}")
+    assert hits and "Textbook" in hits[0]["title"]
+    assert library.smart_search("zzzzzz-nothing") == [] or all("zzzzzz" not in h["title"] for h in library.smart_search("zzzzzz-nothing"))
+
+
+def test_student_asks_for_a_book_gets_it_or_a_request(monkeypatch):
+    chat, bot = phone(), FakeBot()
+    sent = []
+    monkeypatch.setattr(flows.send, "file", lambda c, path, caption="", kind=None: sent.append((c, str(path))) or True)
+    monkeypatch.setattr(library, "path_of", lambda m: Path("/tmp/" + m["title"]))
+    tag = uuid.uuid4().hex[:8]
+    store.add_material(category="textbook", board="ZIMSEC", level="olevel", grade="Form 2", subject="Geography", title=f"Geography Form 2 Textbook {tag}", url="https://x/g.pdf", status="approved")
+    assert flows.handle(bot, msg(chat, f"i want the geography form 2 textbook {tag}"), f"i want the geography form 2 textbook {tag}")
+    assert sent and tag in sent[0][1]
+    owner = phone()
+    monkeypatch.setattr(flows, "OWNER_IDS", {owner})
+    notified = []
+    monkeypatch.setattr(flows, "notify_owners", lambda t: notified.append(t))
+    assert flows.handle(bot, msg(chat, "send me the quantum basket weaving textbook"), "send me the quantum basket weaving textbook")
+    assert "request" in bot.said[-1][1] and notified and "basket" in notified[0]
+    assert store.requests() and store.requests()[0]["phone"] == chat
+
+
+def test_numbered_menu_and_number_selection(monkeypatch):
+    chat, bot = phone(), FakeBot()
+    flows.send_menu(bot, chat)
+    body = [c for c in bot.wa.log if c[0] == "send_list"][-1][1][1]
+    assert "*1.*" in body and "*18.*" in body and len(body) <= 1024 and "Past exam papers" in body
+    flows.handle(bot, msg(chat, "9"), "9")
+    assert any("Past exam papers" in t for _, t in bot.said)                          # 9 = past papers
+    flows.handle(bot, msg(chat, "9"), "9")                                              # no longer in menu mode: a plain number is not a command
+
+
+def test_mock_exam_natural_language_runs_the_exam_builder(monkeypatch):
+    chat, bot = phone(), FakeBot()
+    ran = []
+    monkeypatch.setattr(flows, "_run_mockreq", lambda b, m, t: ran.append(t))
+    flows.handle(bot, msg(chat, "make me a mock exam for maths paper 1 algebra"), "make me a mock exam for maths paper 1 algebra")
+    assert ran
+
+
+# ---------------------------------------------------------------------------------------------- payments by proof of payment
+def test_manual_payment_proof_goes_to_admin_and_approval_activates(monkeypatch):
+    owner, chat = phone(), phone()
+    monkeypatch.setattr(flows, "OWNER_IDS", {owner})
+    monkeypatch.setattr(settings, "OWNER_IDS", {owner})
+    monkeypatch.setattr(settings, "PAYNOW_ID", "")
+    bot = FakeBot()
+    bot.wa.download_media = lambda mid, cap: (b"\x89PNG fake", "image/png")
+    flows.handle(bot, msg(chat, "/fd buy:BASIC"), "/fd buy:BASIC")                    # Paynow off -> manual instructions
+    assert any("screenshot" in t for _, t in bot.said) and flows._state(chat)["step"] == "proof"
+    m = msg(chat, "", "image")
+    m.media = {"kind": "image", "id": "MID"}
+    assert flows.handle_media(bot, m)
+    pid = store.payments("proof")[-1]["id"]
+    assert any(c == owner and "Payment proof" in t for c, t in bot.delivered)
+    flows.handle(bot, msg(owner, f"/approvepay {pid}"), f"/approvepay {pid}")
+    assert store.user(chat)["plan"] == "BASIC" and any(c == chat and "Payment confirmed" in t for c, t in bot.delivered)
+    pid2 = store.add_payment(chat, "r2", "PRO", 10, "manual", "", status="proof")
+    flows.handle(bot, msg(owner, f"/rejectpay {pid2} blurry"), f"/rejectpay {pid2} blurry")
+    assert store.user(chat)["plan"] == "BASIC" and any("blurry" in t for _, t in bot.delivered)
+
+
+def test_paynow_failure_falls_back_to_proof(monkeypatch):
+    chat, bot = phone(), FakeBot()
+    monkeypatch.setattr(flows.payments, "start", lambda *a, **k: (False, "Paynow is down", {}))
+    flows._set(chat, "pay", plan="STARTER")
+    flows.handle(bot, msg(chat, "0771234567"), "0771234567")
+    assert flows._state(chat)["step"] == "proof"
+
+
+def test_free_users_get_upgrade_nudges_paid_do_not():
+    a, b = phone(), phone()
+    assert "STARTER" in plans.upsell_text(store.user(a), "pdf")
+    assert plans.upsell_text(store.user(a), "pdf") is None                              # rate limited
+    plans.activate(b, "PRO")
+    assert plans.upsell_text(store.user(b), "pdf") is None
+    for _ in range(21):
+        plans.consume(a, "chat")
+    assert "4 chats" in plans.low_usage_warning(a) and plans.low_usage_warning(a) is None
+    assert "STARTER" in plans.limit_message(store.user(a), "chat") and "$1" in plans.limit_message(store.user(a), "chat")

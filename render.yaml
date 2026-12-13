@@ -26,6 +26,10 @@ services:
         sync: false
       - key: GEMINI_API_KEYS       # comma separated; only helps if keys are from different Google projects
         sync: false
+      - key: MONGODB_URI           # optional: keeps students, plans and the library across redeploys
+        sync: false
+      - key: PAY_ECOCASH_NUMBER    # manual payments (proof of payment)
+        sync: false
       - key: BOT_PHONE             # the bot's WhatsApp number, digits only (for invite links)
         sync: false
       - key: PAYNOW_ID             # optional: EcoCash payments

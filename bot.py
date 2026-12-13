@@ -357,7 +357,7 @@ class WhatsAppBot:
 
         ok, limit_msg = plans.check(chat, "chat")
         if not ok:
-            return self.reply(chat, limit_msg)
+            return flows.limit_reply(self, chat, limit_msg)
         status = Status(say)
         tok = current_chat_id.set(chat)
         try:
@@ -365,6 +365,7 @@ class WhatsAppBot:
                 answer = run_agent(text, chat, m.name, on_event=status, route=route, user_id=m.user_id)
             status.clear()
             plans.consume(chat, "chat")
+            flows.after_chat(self, chat)
             self.reply(chat, answer, quote=m.id if time.monotonic() - t0 > QUOTE_AFTER else None)
         except Exception as e:
             print(f"AGENT TURN ERROR: {e!r}")
@@ -392,6 +393,13 @@ def _check_tools():
         print(f"[tools] check failed: {e}")
 
 
+_CURRENT: dict = {}
+
+
+def current_bot():
+    return _CURRENT["bot"]
+
+
 def create_app():
     """Builds the Flask app Meta calls (and starts the scheduler). Importing this module starts nothing."""
     missing = [n for n, v in (("WA_ACCESS_TOKEN", WA_ACCESS_TOKEN), ("WA_PHONE_NUMBER_ID", WA_PHONE_NUMBER_ID),
@@ -406,6 +414,7 @@ def create_app():
     threading.Thread(target=_check_tools, daemon=True).start()    # don't delay startup
     wa_state.purge()
     bot = WhatsAppBot()
+    _CURRENT["bot"] = bot
     try:
         print(f"[wa] connected as {bot.wa.whoami()}")
     except Exception as e:
