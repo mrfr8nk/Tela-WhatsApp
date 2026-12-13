@@ -4,6 +4,7 @@ Replaces the original MongoDB (one file, no external service, nothing to pay for
 read-modify-write runs under one re-entrant lock.
 """
 import json
+import re
 import secrets
 import sqlite3
 import threading
@@ -25,6 +26,24 @@ USER_DEFAULTS = {
     "last_active": 0.0, "last_reengage": 0.0, "blocked": 0, "uploads_approved": 0, "uploads_rewarded": 0, "joined_at": 0.0, "usage": "{}",
 }
 _JSON = {"referred_users", "usage"}
+
+
+def norm_level(x: str) -> str:
+    """Any spelling ('O-Level', 'olevel', 'Form 3', 'Grade 5', 'A Level') -> primary | olevel | alevel | ''."""
+    t = re.sub(r"[^a-z0-9]", "", str(x or "").lower())
+    if not t:
+        return ""
+    if "prim" in t or t.startswith("grade"):
+        return "primary"
+    if "alevel" in t:
+        return "alevel"
+    if "olevel" in t:
+        return "olevel"
+    if t.startswith("a") and ("level" in t or "adv" in t) or t in ("form5", "form6", "lower6", "upper6"):
+        return "alevel"
+    if t.startswith("o") or "ordinary" in t or t.startswith("form") or "igcse" in t:
+        return "olevel"
+    return t if t in ("primary", "olevel", "alevel") else ""
 
 
 def _db() -> sqlite3.Connection:
@@ -214,6 +233,7 @@ def add_report(phone: str, text: str) -> int:
 # ---- materials library ---------------------------------------------------------------------------------------------
 def add_material(**f) -> int | None:
     """None if a file with the same hash is already in the library."""
+    f = {**f, "level": norm_level(f.get("level", "")) or str(f.get("level", ""))}
     cols = ("category", "board", "level", "grade", "subject", "year", "paper", "title", "file", "sha256", "uploader", "status", "url", "ref")
     with _lock, _db() as db:
         try:
@@ -232,8 +252,12 @@ def material(mid: int) -> dict | None:
 
 
 def materials(status: str = "approved", category: str | None = None, board: str | None = None, level: str | None = None,
-              subject: str | None = None, year: str | None = None, q: str | None = None, limit: int = 50, offset: int = 0) -> list[dict]:
+              subject: str | None = None, year: str | None = None, q: str | None = None, limit: int = 50, offset: int = 0,
+              grade: str | None = None) -> list[dict]:
     where, args = ["status=?"], [status]
+    if grade:
+        where.append("(LOWER(grade)=LOWER(?) OR grade='')")      # grade-less files (A Level, whole-level books) always match
+        args.append(grade)
     for col, val in (("category", category), ("board", board), ("level", level), ("year", year)):
         if val:
             where.append(f"LOWER({col})=LOWER(?)")
@@ -353,3 +377,32 @@ def put_raw(table: str, row: dict) -> None:
 def materials_all() -> list[dict]:
     with _lock, _db() as db:
         return [dict(r) for r in db.execute("SELECT * FROM materials").fetchall()]
+
+
+def material_subjects(category: str | None, level: str | None, grade: str | None = None) -> list[str]:
+    """Distinct subjects that have approved files for this category/level/grade (the library browser's subject list)."""
+    where, args = ["status='approved'", "subject<>''"], []
+    if category:
+        where.append("category=?")
+        args.append(category)
+    if level:
+        where.append("level=?")
+        args.append(level)
+    if grade:
+        where.append("(LOWER(grade)=LOWER(?) OR grade='')")
+        args.append(grade)
+    with _lock, _db() as db:
+        rows = db.execute(f"SELECT DISTINCT subject FROM materials WHERE {' AND '.join(where)} ORDER BY subject", args).fetchall()
+    seen, out = set(), []
+    for r in rows:                                   # collapse "Physics" / "Physics (ZIMSEC)" duplicates by first word set
+        k = re.sub(r"\s*\(.*?\)", "", r[0]).strip().lower()
+        if k and k not in seen:
+            seen.add(k)
+            out.append(re.sub(r"\s*\(.*?\)", "", r[0]).strip())
+    return out
+
+
+def set_material_url(mid: int, url: str) -> None:
+    with _lock, _db() as db:
+        db.execute("UPDATE materials SET url=? WHERE id=?", (url, int(mid)))
+    mongo.push("material", int(mid))

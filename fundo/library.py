@@ -4,6 +4,7 @@ Free students get FREE_DAILY downloads a day; paid plans are unlimited. Every 3r
 """
 import hashlib
 import json
+import os
 import re
 import shutil
 from pathlib import Path
@@ -58,18 +59,53 @@ def path_of(m: dict) -> Path:
     dest = DIR / f"cdn_{m['id']}{ext}"
     if dest.is_file() and dest.stat().st_size:
         return dest
-    with requests.get(m["url"], stream=True, timeout=60) as r:
-        r.raise_for_status()
-        tmp, size = dest.with_suffix(dest.suffix + ".part"), 0
-        with open(tmp, "wb") as f:
-            for chunk in r.iter_content(1 << 16):
-                size += len(chunk)
-                if size > MAX_BYTES * 2:
-                    tmp.unlink(missing_ok=True)
-                    raise ValueError("file too big")
-                f.write(chunk)
-    tmp.replace(dest)
-    return dest
+    last = None
+    for attempt in range(2):                         # the CDN is a sleeping HF Space: the first request can take a minute to wake it
+        try:
+            with requests.get(m["url"], stream=True, timeout=(15, 90)) as r:
+                r.raise_for_status()
+                tmp, size = dest.with_suffix(dest.suffix + ".part"), 0
+                with open(tmp, "wb") as f:
+                    for chunk in r.iter_content(1 << 16):
+                        size += len(chunk)
+                        if size > MAX_BYTES * 2:
+                            tmp.unlink(missing_ok=True)
+                            raise ValueError("file too big")
+                        f.write(chunk)
+            tmp.replace(dest)
+            return dest
+        except (requests.RequestException, OSError) as e:
+            last = e
+    raise RuntimeError(f"CDN download failed: {last}")
+
+
+CDN_URL = os.getenv("CDN_URL", "https://mrfranko-cdn.hf.space").rstrip("/")
+CDN_API_KEY = os.getenv("CDN_API_KEY", "")            # the upload key; read-only access (downloads) needs none
+
+
+def cdn_upload(path: Path, name: str, folder: str = "fundo/materials/") -> str | None:
+    """Upload to the project CDN (same /upload API the old bot used). None when no CDN_API_KEY is set or the upload fails."""
+    if not CDN_API_KEY:
+        return None
+    import requests
+    safe = re.sub(r"[^A-Za-z0-9._-]", "", re.sub(r"\s+", "_", name)) or "file.pdf"
+    try:
+        with open(path, "rb") as fh:
+            r = requests.post(f"{CDN_URL}/upload", headers={"X-API-Key": CDN_API_KEY}, files={"file": (safe, fh)}, data={"path": folder}, timeout=(15, 90))
+        d = r.json()
+        url = d.get("cdnUrl") or d.get("url") or d.get("fileUrl") if d.get("success") else None
+        return url or None
+    except Exception as e:  # noqa: BLE001
+        print(f"[cdn] upload failed: {type(e).__name__}: {str(e)[:100]}")
+        return None
+
+
+def cdn_in_background(mid: int, path: Path, name: str) -> None:
+    """Copy a new upload to the CDN so it survives a wiped disk (and lands in MongoDB with its url)."""
+    if not CDN_API_KEY:
+        return
+    import threading
+    threading.Thread(target=lambda: (lambda u: u and store.set_material_url(mid, u))(cdn_upload(path, name)), daemon=True, name=f"cdn-{mid}").start()
 
 
 def add_url(meta: dict, url: str, status: str = "approved") -> int | None:
@@ -125,7 +161,7 @@ def guess_meta(filename: str, caption: str = "", ai: str = "") -> dict:
         cat = next((k for k, rx in (("marking", r"mark(ing)?[ _-]?scheme|\bms\b"), ("syllabus", r"syllabus"), ("textbook", r"textbook|book"), ("paper", r"paper|exam|p[1-6]\b|20\d\d")) if re.search(rx, text)), "notes")
     year = str(meta.get("year") or (re.search(r"(19|20)\d\d", text) or [""])[0] or "")
     board = str(meta.get("board") or ("Cambridge" if re.search(r"cambridge|igcse|caie", text) else "ZIMSEC"))
-    return {"category": cat, "board": board, "level": str(meta.get("level") or ""), "subject": str(meta.get("subject") or "").strip()[:60],
+    return {"category": cat, "board": board, "level": store.norm_level(meta.get("level") or "") or store.norm_level(text), "subject": str(meta.get("subject") or "").strip()[:60],
             "year": year, "paper": str(meta.get("paper") or "")[:30], "title": str(meta.get("title") or Path(filename).stem)[:90]}
 
 
@@ -140,6 +176,7 @@ def add_upload(phone: str, src: Path, filename: str, meta: dict, owner_upload: b
     mid = store.add_material(**meta, file=name, sha256=sha, uploader=phone, status="approved" if owner_upload else "pending")
     if mid is None:
         return None, "That file is already in the library. Thank you!"
+    cdn_in_background(mid, DIR / name, Path(filename).name)
     return mid, "ok"
 
 
@@ -159,4 +196,5 @@ def reject(mid: int) -> dict | None:
 
 
 def label(m: dict) -> str:
-    return " · ".join(x for x in (m["subject"] or m["title"], m["year"], m["paper"]) if x)[:24]
+    base = " · ".join(x for x in ((m["subject"] if m["category"] != "textbook" else ""), m["year"], m["paper"]) if x) or m["title"] or m["subject"]
+    return base[:24]

@@ -206,17 +206,41 @@ def flush(timeout: float = 10) -> None:
 
 # ---- restore / import --------------------------------------------------------------------------------------------------
 def restore_if_empty() -> None:
+    """Startup: an empty server restores everything; a running one still picks up library files and questions added in MongoDB
+    (by the old portal or another instance), now and every SYNC_EVERY seconds."""
     from . import store
     if _db is _real_db and not URI:
         return
     try:
         if store.count("users") or store.count("materials"):
-            return
-        n = pull()
+            n = pull(("materials", "questions"))
+        else:
+            n = pull()
         if n:
-            print(f"[mongo] restored {n} records from MongoDB")
+            print(f"[mongo] loaded {n} records from MongoDB")
     except Exception as e:  # noqa: BLE001
         print(f"[mongo] restore skipped: {type(e).__name__}: {str(e)[:120]}")
+    _start_refresher()
+
+
+SYNC_EVERY = int(os.getenv("MONGO_SYNC_SECONDS", "1800"))
+_refresher = None
+
+
+def _start_refresher() -> None:
+    global _refresher
+    if SYNC_EVERY <= 0 or (_refresher and _refresher.is_alive()):
+        return
+
+    def loop():
+        while True:
+            time.sleep(SYNC_EVERY)
+            try:
+                pull(("materials", "questions"))
+            except Exception as e:  # noqa: BLE001
+                print(f"[mongo] refresh failed: {type(e).__name__}: {str(e)[:100]}")
+    _refresher = threading.Thread(target=loop, daemon=True, name="mongo-refresh")
+    _refresher.start()
 
 
 def pull(only: tuple[str, ...] = ("users", "materials", "questions", "payments", "gifts", "flags")) -> int:

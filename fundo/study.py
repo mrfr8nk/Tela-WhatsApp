@@ -55,18 +55,37 @@ def _slug(s: str) -> str:
     return re.sub(r"[^A-Za-z0-9]+", "_", s).strip("_")[:40] or "file"
 
 
-WORKERS = int(__import__('os').getenv('FUNDO_PARALLEL', '7'))
+def workers() -> int:
+    """Parallel AI calls. Too many at once trips the provider's rate limit and fails the whole PDF, so scale with the number of API keys."""
+    env = __import__("os").getenv("FUNDO_PARALLEL")
+    if env and env.isdigit():
+        return max(1, int(env))
+    try:
+        from agent import core
+        return max(2, min(4, 2 * len(core._get_pool().keys)))
+    except Exception:  # noqa: BLE001
+        return 3
 
 
-def _parallel(jobs: list, workers: int = WORKERS) -> list:
-    """Run callables concurrently; each is retried once. Raises the first failure."""
+def _parallel(jobs: list, workers_: int | None = None, tolerate: bool = False) -> list:
+    """Run callables concurrently (llm.complete already retries with backoff). tolerate=True returns None for a job that still fails
+    instead of failing everything; if ALL jobs fail the first error is raised."""
     def run(fn):
         try:
             return fn()
-        except Exception:  # noqa: BLE001
-            return fn()
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        return list(ex.map(run, jobs))
+        except Exception as e:  # noqa: BLE001
+            if not tolerate:
+                raise
+            print(f"[study] part failed: {e}")
+            return e
+    with ThreadPoolExecutor(max_workers=workers_ or workers()) as ex:
+        res = list(ex.map(run, jobs))
+    if tolerate:
+        errs = [r for r in res if isinstance(r, Exception)]
+        if errs and len(errs) == len(res):
+            raise errs[0]
+        res = [None if isinstance(r, Exception) else r for r in res]
+    return res
 
 
 # ---- project ---------------------------------------------------------------------------------------------------------
@@ -200,7 +219,7 @@ def project_pdf(student: dict, subject: str, topic: str = "", on_progress=None) 
             return r
         return inner
 
-    parts = _parallel([wrap(j) for j in jobs], workers=len(jobs))
+    parts = _parallel([wrap(j) for j in jobs[:-1]] + [jobs[-1]])
     pre, stages, poster = parts[0], parts[1:-1], parts[-1]
     m = re.search(r"PROJECT TITLE:\s*(.+)", pre)
     title = (m.group(1).strip().strip('"') if m else f"{subject} School-Based Project")[:120]
@@ -232,14 +251,18 @@ def notebook_pdf(student: dict, board: str, subject: str, topic: str) -> Path:
     grade = student.get("grade") or "Form 4"
     system = (f"You are an expert {board} {subject} teacher writing exam-focused revision notes. Zimbabwe uses Forms 1-6. "
               "Use markdown headings (##, ###), bullet lists, small tables, worked examples and exam tips. Be accurate and concise; no filler.")
-    outline = llm.complete(system, f"List 5 to 7 section titles (one per line, no numbering, no extra text) for revision notes on '{topic}' in {subject} "
-                           f"({board}, {grade}). Order them logically.", fast=True)
-    titles = [re.sub(r"^[\d.\-•*\s]+", "", ln).strip() for ln in outline.splitlines() if ln.strip()][:7] or [topic]
+    try:
+        outline = llm.complete(system, f"List 5 to 7 section titles (one per line, no numbering, no extra text) for revision notes on '{topic}' in {subject} "
+                               f"({board}, {grade}). Order them logically.", fast=True)
+        titles = [re.sub(r"^[\d.\-•*#\s]+", "", ln).strip() for ln in outline.splitlines() if 3 < len(ln.strip()) < 90][:7]
+    except RuntimeError:
+        titles = []
+    titles = titles or ["Key ideas and definitions", "Explanation with examples", "Worked examples", "Common mistakes", "Exam-style questions"]
     jobs = [(lambda t=t: llm.complete(system, f"Write the notes section '{t}' for the topic '{topic}' ({subject}, {board}, {grade}). Include: key definitions, "
                                               "explanations, at least one worked example or diagram described in words, and a short '⚡ Exam tip'. 250-400 words.")) for t in titles]
-    parts = _parallel(jobs)
-    quick = llm.complete(system, f"Give a 'Quick revision checklist' of 8 bullet points and 5 likely exam questions (no answers) for '{topic}' in {subject}.", fast=True)
-    body = [(t, p) for t, p in zip(titles, parts)] + [("Quick revision", quick)]
+    jobs.append(lambda: llm.complete(system, f"Give a 'Quick revision checklist' of 8 bullet points and 5 likely exam questions (no answers) for '{topic}' in {subject}.", fast=True))
+    parts = _parallel(jobs, tolerate=True)                  # one failed section must not lose the whole notebook
+    body = [(t, p or "_This section could not be written this time. Ask for the notebook again to fill it in._") for t, p in zip(titles + ["Quick revision"], parts)]
     out = _out(f"Notebook_{_slug(subject)}")
     pdf.build(out, f"{topic}", f"AI Notebook · {board} {subject}", [f"Prepared for: {student.get('name') or 'Student'}", f"Level: {grade}"], body,
               cover_note="Revision notes generated by Fundo AI. Always check against your syllabus and teacher's notes.")

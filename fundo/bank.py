@@ -132,13 +132,16 @@ def compose(spec: dict) -> dict:
             "source": f"{q['year']} {q['paper']}".strip() or "past paper"} for q in picked]
     gap = total - marks
     generated = 0
+    gen_error = None
     if gap >= 4:
-        gen = _generate(spec, paper, gap, topics)
-        for q in gen:
-            out.append({**q, "source": "Fundo AI"})
-            generated += 1
+        try:
+            for q in _generate(spec, paper, gap, topics):
+                out.append({**q, "source": "Fundo AI"})
+                generated += 1
+        except RuntimeError as e:                       # AI busy: still give a (shorter) exam if the bank had questions
+            gen_error = e
     if not out:
-        raise RuntimeError("I couldn't build that exam right now. Please try again.")
+        raise gen_error or RuntimeError("I couldn't build that exam right now. Please try again.")
     for i, q in enumerate(out, 1):
         q["n"] = i
     return {"title": f"{subject} — {paper.get('name', 'Paper 1')}", "paper": paper, "questions": out, "total": sum(q["marks"] for q in out),
@@ -170,8 +173,13 @@ def fill_answers(exam: dict) -> None:
     missing = [q for q in exam["questions"] if len(q.get("answer", "")) < 3]
     if not missing:
         return
-    data = llm.complete_json('You are a ZIMSEC/Cambridge examiner. For each numbered question write the correct answer / marking points with mark allocation. '
-                             'Return a JSON object {"1": "answer", "2": "answer", ...} keyed by the question number.',
-                             "\n\n".join(f"Q{q['n']} [{q['marks']}]: {q['text']}" + ("\n" + "\n".join(f"{'ABCD'[i]}) {o}" for i, o in enumerate(q["options"])) if q["options"] else "") for q in missing))
+    try:
+        data = llm.complete_json('You are a ZIMSEC/Cambridge examiner. For each numbered question write the correct answer / marking points with mark allocation. '
+                                 'Return a JSON object {"1": "answer", "2": "answer", ...} keyed by the question number. Keep each answer short.',
+                                 "\n\n".join(f"Q{q['n']} [{q['marks']}]: {q['text']}" + ("\n" + "\n".join(f"{'ABCD'[i]}) {o}" for i, o in enumerate(q["options"])) if q["options"] else "") for q in missing))
+        data = data if isinstance(data, dict) else {}
+    except RuntimeError as e:                           # the paper is still useful without model answers
+        print(f"[bank] answers unavailable: {e}")
+        data = {}
     for q in missing:
-        q["answer"] = str(data.get(str(q["n"]), "See your teacher for the marking points."))
+        q["answer"] = str(data.get(str(q["n"])) or "Marking points unavailable for this question: check with your teacher.")

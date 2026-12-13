@@ -515,8 +515,8 @@ def test_numbered_menu_and_number_selection(monkeypatch):
     body = [c for c in bot.wa.log if c[0] == "send_list"][-1][1][1]
     assert "*1.*" in body and "*18.*" in body and len(body) <= 1024 and "Past exam papers" in body
     flows.handle(bot, msg(chat, "9"), "9")
-    assert any("Past exam papers" in t for _, t in bot.said)                          # 9 = past papers
-    flows.handle(bot, msg(chat, "9"), "9")                                              # no longer in menu mode: a plain number is not a command
+    last = bot.wa.log[-1]
+    assert last[0] == "send_list" and "Past exam papers" in last[1][1] and last[1][3][0][0] == "fd:ll:paper:primary"      # 9 = past papers > level picker
 
 
 def test_mock_exam_natural_language_runs_the_exam_builder(monkeypatch):
@@ -567,3 +567,104 @@ def test_free_users_get_upgrade_nudges_paid_do_not():
         plans.consume(a, "chat")
     assert "4 chats" in plans.low_usage_warning(a) and plans.low_usage_warning(a) is None
     assert "STARTER" in plans.limit_message(store.user(a), "chat") and "$1" in plans.limit_message(store.user(a), "chat")
+
+
+# ---------------------------------------------------------------------------------------------- AI robustness (the "busy" / "unreadable" errors)
+def test_llm_retries_falls_back_to_main_model_and_explains_failure(monkeypatch):
+    from agent import core
+    monkeypatch.setattr(llm, "BACKOFF", (0, 0, 0))
+    seen = []
+
+    def flaky(messages, tools, model=None, patient=True):
+        seen.append(model)
+        if len(seen) < 3:
+            raise RuntimeError("Model unreachable: APIStatusError")
+        return NS(content="ok text", tool_calls=None)
+    monkeypatch.setattr(core, "_call_model", flaky)
+    assert llm.complete("s", "u", fast=True) == "ok text"
+    assert seen[0] == settings.AGNES_FAST_MODEL and seen[1] is None and len(seen) == 3          # small model once, then the main one
+    monkeypatch.setattr(core, "_call_model", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("All API keys are rate limited; try again in about 40s.")))
+    with pytest.raises(RuntimeError, match="rate limited"):
+        llm.complete("s", "u")
+
+
+def test_json_cut_off_mid_answer_is_salvaged():
+    assert llm.extract_json('[{"a": 1, "t": "x {y}"}, {"a": 2, "t": "cut off') == [{"a": 1, "t": "x {y}"}]
+    assert llm.extract_json('```json\n[{"a":1,},]\n```') == [{"a": 1}]
+    assert llm.extract_json('{"1": "ans one", "2": "tr') == {"1": "ans one"}
+    with pytest.raises(ValueError):
+        llm.extract_json("sorry, I cannot do that")
+
+
+def test_notebook_survives_a_failed_section_and_exam_survives_ai_outage(monkeypatch, tmp_path):
+    monkeypatch.setattr(study, "OUT", tmp_path)
+    n = {"i": 0}
+
+    def h(system, user):
+        n["i"] += 1
+        if "section titles" in user:
+            return "Cells\nOrganelles\nDivision"
+        if "Organelles" in user:
+            raise RuntimeError("AI busy")
+        return "Some notes text."
+    monkeypatch.setattr(llm, "complete", lambda system, user, fast=False, retries=3: h(system, user))
+    out = study.notebook_pdf({"name": "T", "grade": "Form 3"}, "ZIMSEC", "Biology", "Cells")
+    assert out.is_file()                                                                             # one section failed, the rest still delivered
+    from fundo import bank
+    monkeypatch.setattr(llm, "complete_json", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("AI busy")))
+    for i in range(3):
+        store.add_question(board="ZIMSEC", level="O-Level", subject="Chemistry", year="2020", paper="Paper 2", qnum=i, text=f"Describe the test for chlorine {uuid.uuid4().hex[:6]}", marks=5, topic="Gases")
+    q, s_, info = study.mock_exam_pdf({"name": "T"}, "ZIMSEC", "O-Level", "Chemistry", spec={"marks": 15})
+    assert q.is_file() and info["from_bank"] == 3 and info["generated"] == 0                        # AI down: real questions still make an exam
+
+
+# ---------------------------------------------------------------------------------------------- Fundo library: category > level > grade > subject
+def test_library_browser_walks_level_grade_subject_to_files(monkeypatch):
+    tag = uuid.uuid4().hex[:6]
+    subj = f"Geography{tag}"
+    mid = store.add_material(category="textbook", board="ZIMSEC", level="O-Level", grade="Form 2", subject=subj, title=f"{subj} Form 2 Book", url="https://cdn.example/g.pdf", status="approved")
+    other = store.add_material(category="textbook", board="ZIMSEC", level="olevel", grade="Form 4", subject=subj, title=f"{subj} Form 4 Book", url="https://cdn.example/g4.pdf", status="approved")
+    chat, bot = phone(), FakeBot()
+    sent = []
+    monkeypatch.setattr(flows, "_send_material", lambda b, c, i: sent.append(i))
+    flows.handle(bot, msg(chat, "/fd lib:textbook"), "/fd lib:textbook")
+    assert [r[0] for r in bot.wa.log[-1][1][3]] == ["fd:ll:textbook:primary", "fd:ll:textbook:olevel", "fd:ll:textbook:alevel"]
+    flows.handle(bot, msg(chat, "/fd ll:textbook:olevel"), "/fd ll:textbook:olevel")
+    grades = bot.wa.log[-1][1][3]
+    assert [g[1] for g in grades][:4] == ["Form 1", "Form 2", "Form 3", "Form 4"]
+    flows.handle(bot, msg(chat, "/fd lg:1"), "/fd lg:1")                                              # Form 2
+    subjects = bot.wa.log[-1][1][3]
+    assert any(subj in r[1] for r in subjects)
+    idx = next(i for i, r in enumerate(subjects) if subj in r[1])
+    flows.handle(bot, msg(chat, f"/fd lsub:{idx}"), f"/fd lsub:{idx}")
+    files = bot.wa.log[-1][1][3]
+    assert [r[0] for r in files] == [f"fd:mat:{mid}"]                                                 # only the Form 2 book, not Form 4
+    # A Level skips the grade step, and an empty subject becomes a request instead of a dead end
+    flows.handle(bot, msg(chat, "/fd ll:paper:alevel"), "/fd ll:paper:alevel")
+    assert "Nothing uploaded" in bot.wa.log[-1][1][1]
+    flows.handle(bot, msg(chat, "/fd lsub:0"), "/fd lsub:0")
+    assert store.requests()[0]["phone"] == chat and "asked the admin" in bot.said[-1][1]
+
+
+def test_levels_are_normalised_whatever_the_source():
+    assert [store.norm_level(x) for x in ("O-Level", "olevel", "Form 3", "Grade 5", "A Level", "Cambridge A-Level", "primary", "")] == ["olevel", "olevel", "olevel", "primary", "alevel", "alevel", "primary", ""]
+
+
+def test_upload_goes_to_the_cdn_when_a_key_is_configured(monkeypatch, tmp_path):
+    f = tmp_path / "x.pdf"
+    f.write_bytes(b"%PDF-1.4 x")
+    assert library.cdn_upload(f, "x.pdf") is None                                                      # no key: nothing is sent anywhere
+    monkeypatch.setattr(library, "CDN_API_KEY", "k")
+    import requests
+    got = {}
+    monkeypatch.setattr(requests, "post", lambda url, **kw: got.update(url=url, **kw) or NS(json=lambda: {"success": True, "cdnUrl": "https://cdn/x.pdf"}))
+    assert library.cdn_upload(f, "my file (1).pdf") == "https://cdn/x.pdf"
+    assert got["url"].endswith("/upload") and got["headers"] == {"X-API-Key": "k"} and got["data"] == {"path": "fundo/materials/"}
+
+
+def test_mongo_refresh_picks_up_new_library_files_on_a_running_server(fake_mongo):
+    from fundo import mongo
+    fake_mongo["materials"].docs["n1"] = {"_id": "n1", "category": "paper", "level": "alevel", "subject": "Chemistry", "title": f"Chem 2023 {uuid.uuid4().hex[:4]}", "url": "https://cdn/c.pdf", "approved": True}
+    store.user(phone())                                                                                 # server already has data
+    mongo.restore_if_empty()
+    assert any(m["ref"] == "n1" and m["level"] == "alevel" for m in store.materials("approved", subject="Chemistry"))

@@ -274,13 +274,37 @@ def action(bot, m, act: str) -> bool:
     elif act == "upload":
         _set(chat, "upload")
         bot.reply(chat, "📤 Send the PDF (or image) now. Add a caption like *Maths P1 2023 ZIMSEC*. Every 3 approved uploads earn a bonus!")
-    elif act.startswith("lib:"):
+    elif act.startswith("lib:"):                                  # Fundo's library: category > level > grade > subject > file
         cat = act[4:]
-        _set(chat, "libsearch", cat=cat)
-        rows = library.search("", cat, 10)
-        bot.reply(chat, f"📚 *{library.CATEGORIES.get(cat, cat)}*: " + ("pick one below, or type a subject/year to search." if rows else "nothing here yet. Type a subject to search, or upload one with *Upload a file* in the library menu."))
-        if rows:
-            _lib_list(bot, chat, rows)
+        _set(chat, "libbrowse", cat=cat)
+        have = store.count_materials().get("approved", 0)
+        bot.wa.send_list(chat, f"📚 *{library.CATEGORIES.get(cat, cat)}*\nChoose your level, or just type what you need (e.g. _2022 maths paper 1_)." + ("" if have else "\n_The library is still being filled: if something is missing I'll request it for you._"),
+                         "Choose level", [(f"fd:ll:{cat}:{k}", lab) for k, lab, _ in study.LEVELS])
+    elif act.startswith("ll:"):
+        _, cat, lvl = act.split(":")
+        label_, grades = next(((lb, g) for k, lb, g in study.LEVELS if k == lvl), (lvl, []))
+        if lvl == "alevel":
+            _lib_subjects(bot, chat, cat, lvl, "", 0)
+        else:
+            _set(chat, "libbrowse", cat=cat, lvl=lvl, grades=grades)
+            bot.wa.send_list(chat, f"🎓 {label_}: which grade/form?", "Choose", [(f"fd:lg:{i}", g) for i, g in enumerate(grades)] + ([("fd:lg:all", "All grades")] if len(grades) < 10 else []))
+    elif act.startswith("lg:"):
+        s_ = _state(chat) or {}
+        if "cat" in s_ and "lvl" in s_:
+            grade = "" if act[3:] == "all" else s_["grades"][int(act[3:])]
+            _lib_subjects(bot, chat, s_["cat"], s_["lvl"], grade, 0)
+    elif act.startswith("lpg:"):
+        s_ = _state(chat) or {}
+        if "cat" in s_:
+            _lib_subjects(bot, chat, s_["cat"], s_["lvl"], s_.get("grade", ""), int(act[4:]))
+    elif act.startswith("lsub:"):
+        s_ = _state(chat) or {}
+        if s_.get("subjects"):
+            _lib_files(bot, chat, s_, s_["subjects"][int(act[5:])], 0)
+    elif act.startswith("lmore:"):
+        s_ = _state(chat) or {}
+        if s_.get("subject"):
+            _lib_files(bot, chat, s_, s_["subject"], int(act[6:]))
     elif act.startswith("mat:"):
         _send_material(bot, chat, int(act[4:]))
     elif act.startswith("mb:"):
@@ -319,6 +343,38 @@ def _subject_page(bot, chat, board, level, page):
     if (page + 1) * per < len(subs):
         rows = rows[:9] + [(f"fd:mp:{page + 1}", "More subjects ➡️")] if len(rows) == 10 else rows + [(f"fd:mp:{page + 1}", "More subjects ➡️")]
     bot.wa.send_list(chat, f"📚 {board} {level}: choose a subject", "Choose subject", rows[:10])
+
+
+def _lib_subjects(bot, chat, cat, lvl, grade, page):
+    """Subjects that have files for this category/level/grade; falls back to the syllabus subject list so students can still request one."""
+    subs = store.material_subjects(cat, lvl, grade or None)
+    from_db = bool(subs)
+    if not subs:
+        key = {"primary": "Primary", "olevel": "O-Level", "alevel": "A-Level"}[lvl]
+        subs = study.exam_subjects("ZIMSEC", key)
+    per = 9
+    chunk = subs[page * per:(page + 1) * per]
+    rows = [(f"fd:lsub:{page * per + i}", x[:24]) for i, x in enumerate(chunk)]
+    if (page + 1) * per < len(subs):
+        rows.append((f"fd:lpg:{page + 1}", "More subjects ➡️"))
+    _set(chat, "libbrowse", cat=cat, lvl=lvl, grade=grade, subjects=subs)
+    where = f"{dict((k, lb) for k, lb, _ in study.LEVELS)[lvl]}{' · ' + grade if grade else ''}"
+    bot.wa.send_list(chat, f"📖 *{library.CATEGORIES.get(cat, cat)}* · {where}\n" + ("Pick a subject:" if from_db else "Nothing uploaded for this yet. Pick a subject and I'll request it for you:"), "Choose subject", rows)
+
+
+def _lib_files(bot, chat, s_, subject, offset):
+    rows = store.materials("approved", category=s_["cat"], level=s_["lvl"], grade=s_.get("grade") or None, subject=subject, limit=10, offset=offset)
+    _set(chat, "libbrowse", **{k: v for k, v in s_.items() if k not in ("step", "ts")}, subject=subject)
+    if not rows:
+        rid = store.add_request(chat, f"{s_['cat']} {s_['lvl']} {s_.get('grade', '')} {subject}".strip())
+        notify_owners(f"📚 Material request #{rid} from {chat}: {s_['cat']} / {s_['lvl']} / {s_.get('grade') or 'any grade'} / {subject}\n/addurl or upload it, then /fulfil {rid}")
+        return bot.reply(chat, f"🔎 No *{subject}* files here yet. I've asked the admin to add it (ref #{rid}) and I'll message you when it's ready.")
+    more = len(rows) == 10
+    show = rows[:9] if more else rows
+    items = [(f"fd:mat:{r['id']}", library.label(r) or "Material", f"{r['title']}"[:72]) for r in show]
+    if more:
+        items.append((f"fd:lmore:{offset + 9}", "More files ➡️"))
+    bot.wa.send_list(chat, f"📄 *{subject}*: tap the file you want:", "Files", items)
 
 
 def _lib_list(bot, chat, rows):
@@ -718,9 +774,9 @@ def handle(bot, m, text: str) -> bool:
         elif step == "pay":
             _set(chat, "pay", plan=s["plan"])
             _run_pay(bot, chat, text, s["plan"])
-        elif step == "libsearch":
+        elif step in ("libsearch", "libbrowse"):
             rows = [r for r in library.smart_search(text, 20) if not s.get("cat") or r["category"] == s["cat"]][:10]
-            _set(chat, "libsearch", cat=s.get("cat"))
+            _set(chat, "libbrowse", **{k: v for k, v in s.items() if k not in ("step", "ts")})
             if rows:
                 _lib_list(bot, chat, rows)
             else:

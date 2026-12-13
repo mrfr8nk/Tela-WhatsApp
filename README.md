@@ -44,6 +44,12 @@ Recommended: `OWNER_IDS` (your number), `BOT_PHONE` (invite links). Optional: `P
 - **Numbered menu** like the old bot (reply 1 to 18) plus the tap list.
 - **Fixed:** "Assistant tool call arguments must be valid JSON" (400). Cut-off tool calls are repaired before they are stored or sent, and a chat that was already poisoned drops its history and retries by itself, so no reset is needed.
 
+## v2.1: library, CDN and reliability
+- **Library works like Fundo's:** category (syllabus, past papers, marking schemes, textbooks, notes) > level (Primary, O Level, A Level) > grade/form (A Level skips it) > subject > file. Typing also works ("2022 maths paper 1"). A subject with no files becomes a request to the admin instead of a dead end.
+- **Old materials load by themselves.** With `MONGODB_URI` set, every start (and every 30 minutes) the bot reads `materials` and `examquestions` from MongoDB and adds anything new; files are fetched from their CDN `url` the first time a student asks for them. Levels are normalised (`olevel`, `O-Level`, `Form 3` all mean the same).
+- **CDN:** set `CDN_API_KEY` to copy new uploads to the CDN (same `/upload` API as the old bot). The key is **not** in the code; the old bot had it hard-coded, so treat that key as leaked and replace it.
+- **"AI busy" and "unreadable answer" errors:** fewer simultaneous AI calls (scaled to your number of keys, override with `FUNDO_PARALLEL`), retries with backoff, the small model falls back to the main one, cut-off JSON is repaired, and a failed section no longer loses the whole notebook or exam. If the AI is down, an exam is still built from past-paper questions. When it truly fails the message now says why (for example rate limited).
+
 ## What changed from the old Fundo bot, and what is NOT verified
 - **Dead third-party APIs removed** (bk9, omegatech, pollinations, stacktoy workers, duckai, tmpfiles, nvidia, etc.). Text now uses Agnes, everything multimodal uses Gemini.
 - **AI song generator dropped**: it only worked through a dead API and there is no live replacement.
