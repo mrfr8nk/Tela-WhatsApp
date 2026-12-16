@@ -4,7 +4,7 @@ import os
 NAME = os.getenv("BOT_NAME", "Fundo AI")
 TAGLINE = "Learn • Innovate • Excel"
 SIGNATURE = "— _Fundo AI 🤖🔥_"
-SITE = os.getenv("FUNDO_SITE", "fundoai.synapex.co.zw")
+SITE = os.getenv("FUNDO_SITE", "www.fundoai.cv")
 CHANNEL_URL = os.getenv("FUNDO_CHANNEL_URL", "https://whatsapp.com/channel/0029VbCigmv96H4JhJDwsd0X")
 CREATOR = "Darrell Mucheri"
 PARTNER = "Crejinai Makanyisa"
@@ -36,6 +36,7 @@ WELCOME = f"""🤖 *{NAME} — Your Smart Academic Companion* 🔥
 👨‍💻 *Created by:* {CREATOR}
 🤝 *Co-owner:* {PARTNER}
 🔗 {SITE}
+🌐 Type *weblink* for a code to log in on the website
 
 ━━━━━━━━━━━━━━━━━━━
 📜 By tapping *Accept* you agree to use this app for educational purposes only."""

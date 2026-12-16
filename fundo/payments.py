@@ -44,8 +44,8 @@ def start(phone: str, plan: str, ecocash: str, email: str = "") -> tuple[bool, s
     amount = plans.PLANS[plan]["price"]
     ref = f"FUNDO-{phone}-{int(time.time())}"
     fields = {"id": settings.PAYNOW_ID, "reference": ref, "amount": f"{amount:.2f}", "additionalinfo": f"Fundo AI {plan} plan",
-              "returnurl": f"https://{settings.env('FUNDO_SITE', 'fundoai.synapex.co.zw')}/paynow/return",
-              "resulturl": f"https://{settings.env('FUNDO_SITE', 'fundoai.synapex.co.zw')}/paynow/result",
+              "returnurl": f"https://{settings.env('FUNDO_SITE', 'www.fundoai.cv')}/paynow/return",
+              "resulturl": f"https://{settings.env('FUNDO_SITE', 'www.fundoai.cv')}/paynow/result",
               "authemail": email or settings.PAYNOW_AUTH_EMAIL or "payments@fundo.ai", "phone": ecocash, "method": "ecocash", "status": "Message"}
     fields["hash"] = sign(list(fields.values()))
     try:

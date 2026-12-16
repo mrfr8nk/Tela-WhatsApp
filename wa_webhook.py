@@ -117,14 +117,15 @@ def _message(m: dict, contacts: list) -> Inbound:
 
 
 def create_app(on_message, *, verify_token: str, app_secret: str, phone_number_id: str | None = None, allow_unsigned: bool = False,
-               on_failure=None):
+               on_failure=None, health_root=True):
     from flask import Flask, request
 
     app = Flask(__name__)
 
-    @app.get("/")
-    def health():
-        return "ok"
+    if health_root:                    # when the website is mounted it owns "/"; the health check is then /healthz
+        @app.get("/")
+        def health():
+            return "ok"
 
     @app.get("/webhook")
     def verify():

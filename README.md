@@ -213,3 +213,7 @@ step is a request that re-sends the system prompt + all tool schemas + history. 
   Identical file+question pairs are cached so they are never sent twice. Google counts limits per *project*, so
   extra `GEMINI_API_KEYS` only help if they come from different Google Cloud projects.
 
+
+
+## v3 — website
+Fundo AI now has a React + TypeScript website in `web/`, served by the same service as the bot. See [web/README.md](web/README.md). WhatsApp users send **weblink** to get a code for signing up or resetting their password on the site.

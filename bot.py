@@ -8,6 +8,7 @@ indicator), no slash-command menu (a tap-able list instead), replies only inside
 (otherwise a template message or a queue), and the user is identified by phone number (or a BSUID).
 """
 import atexit
+import os
 import contextlib
 import json
 import threading
@@ -421,7 +422,11 @@ def create_app():
         print(f"[wa] could not read the phone number ({e!r}); check WA_ACCESS_TOKEN and WA_PHONE_NUMBER_ID")
     scheduler.start(bot.deliver, bot.run_task)
     app = create_webhook_app(bot.on_message, verify_token=WA_VERIFY_TOKEN, app_secret=WA_APP_SECRET, phone_number_id=WA_PHONE_NUMBER_ID,
-                             allow_unsigned=WA_ALLOW_UNSIGNED, on_failure=bot.on_failure)
+                             allow_unsigned=WA_ALLOW_UNSIGNED, on_failure=bot.on_failure,
+                             health_root=os.getenv("FUNDO_WEB", "1") == "0")
+    if os.getenv("FUNDO_WEB", "1") != "0":            # the Fundo AI website lives in the same service (same database, same plans)
+        from web.app import mount
+        mount(app)
     app.bot = bot
     return app
 

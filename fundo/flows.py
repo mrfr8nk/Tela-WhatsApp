@@ -16,7 +16,7 @@ import wa_state
 from agent import ask, vision
 from settings import BOT_PHONE, DATA_DIR, OWNER_IDS, PAY_ACCOUNT_NAME, PAY_ECOCASH_NUMBER, norm_id
 
-from . import bank, library, media, mongo, payments, plans, send, store, study, theme
+from . import bank, library, media, mongo, nudges, payments, plans, send, store, study, theme
 from .textclean import plain
 
 MOCK_RX = re.compile(r"\b(mock|practice (exam|paper|test)|exam paper|test paper|exam for)\b")
@@ -36,7 +36,7 @@ MENU_ROWS = [
     ("fd:build", "Build apps", "Websites and apps (Pro)"), ("fd:account", "Account and plans", "Usage, upgrade, invite"),
 ]
 OWNER_CMDS = {"payments", "approvepay", "rejectpay", "addurl", "importjson", "importmongo", "syncmongo", "index", "bank", "requests", "fulfil", "stats", "broadcast", "grant", "gift", "block", "unblock", "unlimited", "pending", "approve", "reject", "users"}
-USER_CMDS = {"plans", "upgrade", "usage", "invite", "redeem", "support", "speak", "about", "account", "profile", "cancel", "fd"}
+USER_CMDS = {"plans", "upgrade", "usage", "invite", "redeem", "support", "speak", "about", "account", "profile", "cancel", "fd", "weblink"}
 
 
 def owners() -> list[str]:
@@ -59,7 +59,7 @@ NUM_MENU = [  # (number shown to the student, action)
     ("💬", "Chat with Fundo AI", "chat"), ("🖼️", "Generate images", "image"), ("📚", "Full project PDF (ZIMSEC)", "project"), ("📓", "AI Notebook (revision notes)", "notebook"),
     ("🎓", "Mock exam generator", "mock"), ("❓", "Flash quiz", "quiz"), ("📖", "Study materials library", "library"), ("📜", "Syllabuses", "lib:syllabus"),
     ("📄", "Past exam papers", "lib:paper"), ("✅", "Marking schemes", "lib:marking"), ("📘", "Textbooks", "lib:textbook"), ("🎧", "Voice reply", "voice"),
-    ("💻", "Build apps and run code", "build"), ("📊", "Usage and credits", "usage"), ("⬆️", "Upgrade plan", "upgrade"), ("👤", "Account and settings", "account"),
+    ("💻", "Build apps and run code", "build"), ("🌐", "Website login code", "weblink"), ("📊", "Usage and credits", "usage"), ("⬆️", "Upgrade plan", "upgrade"), ("👤", "Account and settings", "account"),
     ("📤", "Upload materials (earn rewards)", "upload"), ("ℹ️", "About", "about")]
 
 
@@ -102,6 +102,17 @@ def after_chat(bot, chat) -> None:
     if w:
         bot.reply(chat, w)
         bot.wa.send_buttons(chat, "Upgrade in one minute:", [("fd:upgrade", "⬆️ Upgrade"), ("fd:invite", "🎁 Earn free chats")])
+        return
+    try:
+        if nudges.channel_due(chat):
+            nudges.mark_channel(chat, False)
+            bot.wa.send_buttons(chat, nudges.CHANNEL_TEXT, [("fd:chanjoined", "✅ I've joined"), ("fd:chanlater", "Later")])
+        elif nudges.share_due(chat):
+            bot.wa.send_buttons(chat, nudges.SHARE_TEXT, [("fd:upload", "📤 Upload now"), ("fd:chanlater", "Later")])
+        else:
+            nudges.share_due(chat)
+    except Exception as e:  # noqa: BLE001
+        print(f"[fundo] nudge failed: {e!r}")
 
 
 def _guard(bot, chat, feature) -> bool:
@@ -199,8 +210,18 @@ def _finish_onboarding(bot, chat) -> bool:
 
 
 # ---- menu actions ----------------------------------------------------------------------------------------------------
+def _weblink(bot, chat) -> None:
+    import secrets
+    code = "".join(secrets.choice("0123456789") for _ in range(6))
+    store.set_flag(f"webcode:{chat}", {"code": code, "exp": time.time() + 900})
+    bot.reply(chat, f"🌐 Your website code is *{code}* (valid 15 minutes). Enter it on {theme.SITE} with this number to open your account there. Never share it.")
+
+
 def action(bot, m, act: str) -> bool:
     chat = m.chat_id
+    if act == "weblink":
+        _weblink(bot, chat)
+        return True
     if act == "menu":
         send_menu(bot, chat)
     elif act == "chat":
@@ -272,9 +293,15 @@ def action(bot, m, act: str) -> bool:
     elif act == "profile":
         _set(chat, "name")
         bot.reply(chat, "✏️ Let's update your profile. What is your *name*?")
+    elif act == "chanjoined":
+        nudges.mark_channel(chat, True)
+        bot.reply(chat, "🙌 Thanks for joining the Fundo AI channel!")
+    elif act == "chanlater":
+        nudges.mark_channel(chat, False)
+        bot.reply(chat, "No problem. Type *menu* any time.")
     elif act == "upload":
-        _set(chat, "upload")
-        bot.reply(chat, "📤 Send the PDF (or image) now. Add a caption like *Maths P1 2023 ZIMSEC*. Every 3 approved uploads earn a bonus!")
+        _set(chat, "upload", n=0)
+        bot.reply(chat, "📤 Send your PDFs or images now, *as many as you like*. Add a caption like *Maths P1 2023 ZIMSEC*. The admin approves each one, and every 3 approved uploads earn a bonus! Type *done* when finished.")
     elif act.startswith("lib:"):                                  # Fundo's library: category > level > grade > subject > file
         cat = act[4:]
         _set(chat, "libbrowse", cat=cat)
@@ -368,7 +395,7 @@ def _lib_files(bot, chat, s_, subject, offset=0):
     if not rows:
         rid = store.add_request(chat, f"{s_['cat']} {s_['lvl']} {s_.get('grade', '')} {subject}".strip())
         notify_owners(f"📚 Material request #{rid} from {chat}: {s_['cat']} / {s_['lvl']} / {s_.get('grade') or 'any grade'} / {subject}\n/addurl or upload it, then /fulfil {rid}")
-        return bot.reply(chat, f"🔎 No *{subject}* files here yet. I've asked the admin to add it (ref #{rid}) and I'll message you when it's ready.")
+        return bot.reply(chat, f"🔎 No *{subject}* files here yet. I've asked the admin to add it (ref #{rid}) and I'll message you when it's ready.\n\n📤 Have it yourself? Send *upload* to share it with other students.")
     _lib_list(bot, chat, rows, f"📄 *{subject}* · {library.CATEGORIES.get(s_['cat'], s_['cat'])}", keep=s_)
 
 
@@ -495,7 +522,7 @@ def _book_request(bot, chat, text):
     if not rows:
         rid = store.add_request(chat, text)
         notify_owners(f"📚 Material request #{rid} from {chat}: {text[:200]}\nAdd it with /addurl or by uploading, then /fulfil {rid}")
-        return bot.reply(chat, "🔎 I don't have that in the library yet. I've sent your request to the admin (ref #%d) and I'll message you as soon as it's added." % rid)
+        return bot.reply(chat, "🔎 I don't have that in the library yet. I've sent your request to the admin (ref #%d) and I'll message you as soon as it's added.\n\n📤 Have it yourself? Send *upload* to share it with other students." % rid)
     if len(rows) == 1 or library.label(rows[0]) != library.label(rows[1]) and rows[0]["title"] != rows[1]["title"] and _strong(text, rows[0]) and not _strong(text, rows[1]):
         return _send_material(bot, chat, rows[0]["id"])
     _lib_list(bot, chat, rows, f"📚 I found matches for *{text[:40]}*")
@@ -574,7 +601,9 @@ def _run_pay(bot, chat, text, plan):
 
 def _upload(bot, m, media_info) -> bool:
     chat = m.chat_id
-    STATE.pop(chat, None)
+    st = _state(chat) or {}
+    n = int(st.get("n", 0)) + 1
+    _set(chat, "upload", n=n)
     try:
         data, mime = bot.wa.download_media(media_info["id"], 25 * 1024 * 1024)
     except Exception as e:  # noqa: BLE001
@@ -602,7 +631,7 @@ def _upload(bot, m, media_info) -> bool:
         if meta["category"] == "paper":
             bank.index_in_background(mid)
     else:
-        bot.reply(chat, "📥 Thanks! Your upload is waiting for approval. You'll get a reward after every 3 approved uploads.")
+        bot.reply(chat, f"📥 File {n} received and waiting for admin approval. Send more, or type *done*.")
         for o in owners():
             bot.deliver(o, f"📥 New upload #{mid} from {m.name} ({chat}): {meta['title']} [{meta['category']}, {meta['board']}, {meta['subject']} {meta['year']}]\nReply */approve {mid}* or */reject {mid}*")
     return True
@@ -752,6 +781,11 @@ def handle(bot, m, text: str) -> bool:
     st0 = _state(chat)
     if low.isdigit() and st0 and st0["step"] == "menu" and 1 <= int(low) <= len(NUM_MENU):
         return action(bot, m, NUM_MENU[int(low) - 1][2])
+    if st0 and st0["step"] == "upload" and low in ("done", "stop", "finish", "finished", "cancel", "menu", "that's all"):
+        n = int(st0.get("n", 0))
+        STATE.pop(chat, None)
+        bot.reply(chat, f"✅ Thank you! {n} file(s) sent for approval. You'll hear back when they're approved." if n else "Okay, upload cancelled.")
+        return True
     if st0 and st0["step"] == "libpick" and not text.startswith("/"):
         if re.fullmatch(r"[\d\s,.&and]+", low) and re.search(r"\d", low):
             return _pick_numbers(bot, chat, text, st0)
@@ -770,6 +804,9 @@ def handle(bot, m, text: str) -> bool:
         bot.reply(chat, "👌 Cancelled.")
         return True
     word = low.lstrip("/")
+    if word in ("weblink", "webcode", "website"):                      # one-time code that lets this number sign up / reset on the website
+        _weblink(bot, chat)
+        return True
     if word in ("plans", "usage", "invite", "upgrade", "about", "account", "profile", "menu") and len(low) < 12:
         return action(bot, m, word)
     if cmd in ("redeem", "support", "speak") and arg.strip():
